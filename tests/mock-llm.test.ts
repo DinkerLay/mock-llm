@@ -21,6 +21,7 @@ import {
   type SampledScenarioPlan,
 } from '../src/index.js'
 import { assertSafeRelPath } from '../src/trace-compiler.js'
+import { adaptToolCallArgs } from '../src/server.js'
 
 interface ParsedSseResult {
   reasoning: string
@@ -101,22 +102,26 @@ function executeToolLocally(workDir: string, toolName: string, args: Record<stri
     return `exit_code=${res.status ?? -1}\nSTDOUT:\n${res.stdout ?? ''}\nSTDERR:\n${res.stderr ?? ''}`
   }
   if (toolName === 'write') {
-    const rel = String(args.path ?? '').replace(/^\/+/, '')
+    assert.ok(typeof args.file_path === 'string' && args.file_path.length > 0, 'write requires file_path')
+    const rel = args.file_path.replace(/^\/+/, '')
     const full = path.join(workDir, rel)
     fs.mkdirSync(path.dirname(full), { recursive: true })
     fs.writeFileSync(full, String(args.content ?? ''), 'utf8')
     return `Wrote ${rel} (${Buffer.byteLength(String(args.content ?? ''), 'utf8')} bytes)`
   }
   if (toolName === 'read') {
-    const rel = String(args.path ?? '').replace(/^\/+/, '')
+    assert.ok(typeof args.file_path === 'string' && args.file_path.length > 0, 'read requires file_path')
+    const rel = args.file_path.replace(/^\/+/, '')
     const full = path.join(workDir, rel)
     return fs.readFileSync(full, 'utf8')
   }
   if (toolName === 'edit') {
-    const rel = String(args.path ?? '').replace(/^\/+/, '')
+    assert.ok(typeof args.file_path === 'string' && args.file_path.length > 0, 'edit requires file_path')
+    const rel = args.file_path.replace(/^\/+/, '')
     const full = path.join(workDir, rel)
-    const oldStr = String(args.oldString ?? '')
-    const newStr = String(args.newString ?? '')
+    const oldStr = String(args.old_string ?? '')
+    const newStr = String(args.new_string ?? '')
+    assert.ok(oldStr.length > 0, 'edit requires old_string')
     const cur = fs.readFileSync(full, 'utf8')
     assert.ok(cur.includes(oldStr), `edit target missing in ${rel}`)
     fs.writeFileSync(full, cur.replace(oldStr, newStr), 'utf8')
@@ -751,5 +756,33 @@ test('7. Round-1 L2 Review C5 Regressions (P0-2/P0-3/P0-5/P1-1/P1-3/P1-4/P1-5/P2
   })
   assert.notEqual(cliBad.status, 0)
   assert.ok((cliBad.stderr ?? '').includes('Invalid "--tok-per-sec=abc"'))
+
+  // Live DSH/Claude Code vs alternate OpenAI tool schema adaptation regression
+  const dshAdapted = adaptToolCallArgs(
+    'write',
+    { file_path: 'dir/sol.py', content: 'x=1' },
+    [{ type: 'function', function: { name: 'write', parameters: { properties: { file_path: {}, content: {} } } } }],
+  )
+  assert.equal(dshAdapted.file_path, 'dir/sol.py')
+  assert.equal('path' in dshAdapted, false)
+
+  const altWrite = adaptToolCallArgs(
+    'write',
+    { file_path: 'dir/sol.py', content: 'x=1' },
+    [{ type: 'function', function: { name: 'write', parameters: { properties: { path: {}, content: {} } } } }],
+  )
+  assert.equal(altWrite.path, 'dir/sol.py')
+  assert.equal('file_path' in altWrite, false)
+
+  const altEdit = adaptToolCallArgs(
+    'edit',
+    { file_path: 'a.html', old_string: 'dark', new_string: 'light' },
+    [{ type: 'function', function: { name: 'edit', parameters: { properties: { path: {}, oldString: {}, newString: {} } } } }],
+  )
+  assert.equal(altEdit.path, 'a.html')
+  assert.equal(altEdit.oldString, 'dark')
+  assert.equal(altEdit.newString, 'light')
+  assert.equal('file_path' in altEdit, false)
 })
+
 

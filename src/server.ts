@@ -43,13 +43,91 @@ interface ChatMessage {
   tool_call_id?: string
 }
 
+interface OpenAiToolDefinition {
+  type?: string
+  function?: {
+    name?: string
+    parameters?: {
+      properties?: Record<string, unknown>
+    }
+  }
+}
+
 interface ChatCompletionRequest {
   model?: string
   messages?: ChatMessage[]
+  tools?: OpenAiToolDefinition[]
   stream?: boolean
   max_tokens?: number
   max_completion_tokens?: number
   stream_options?: { include_usage?: boolean }
+}
+
+/**
+ * Adapts canonical Claude Code / DSH tool arguments (`file_path`, `old_string`,
+ * `new_string`, `command`, `path`) to match the exact JSON Schema properties
+ * declared by the calling agent in `body.tools`, when provided.
+ */
+export function adaptToolCallArgs(
+  toolName: string,
+  rawArgs: Readonly<Record<string, unknown>>,
+  requestTools?: readonly OpenAiToolDefinition[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...rawArgs }
+  if (!Array.isArray(requestTools) || requestTools.length === 0) return out
+
+  const match = requestTools.find((t) => t?.function?.name === toolName)
+  const props = match?.function?.parameters?.properties
+  if (!props || typeof props !== 'object') return out
+
+  const hasProp = (k: string) => Object.prototype.hasOwnProperty.call(props, k)
+
+  if (toolName === 'write' || toolName === 'read' || toolName === 'edit') {
+    if ('file_path' in out && hasProp('path') && !hasProp('file_path')) {
+      out.path = out.file_path
+      delete out.file_path
+    } else if ('path' in out && hasProp('file_path') && !hasProp('path')) {
+      out.file_path = out.path
+      delete out.path
+    }
+  }
+
+  if (toolName === 'edit') {
+    if ('old_string' in out && !hasProp('old_string')) {
+      if (hasProp('oldString')) {
+        out.oldString = out.old_string
+        delete out.old_string
+      } else if (hasProp('oldText')) {
+        out.oldText = out.old_string
+        delete out.old_string
+      }
+    }
+    if ('new_string' in out && !hasProp('new_string')) {
+      if (hasProp('newString')) {
+        out.newString = out.new_string
+        delete out.new_string
+      } else if (hasProp('newText')) {
+        out.newText = out.new_string
+        delete out.new_string
+      }
+    }
+  }
+
+  if (toolName === 'grep') {
+    if ('path' in out && hasProp('file_path') && !hasProp('path')) {
+      out.file_path = out.path
+      delete out.path
+    }
+  }
+
+  if (toolName === 'bash') {
+    if ('command' in out && hasProp('cmd') && !hasProp('command')) {
+      out.cmd = out.command
+      delete out.command
+    }
+  }
+
+  return out
 }
 
 const CHARS_PER_TOKEN = 4
@@ -733,7 +811,8 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
             if (stepIdx < steps.length) {
               const step = steps[stepIdx]!
               const callId = `call_${tag.runId}_t${tag.turnIdx}_${stepIdx}`
-              const argsJson = JSON.stringify(step.args)
+              const adaptedArgs = adaptToolCallArgs(step.toolName, step.args, body.tools)
+              const argsJson = JSON.stringify(adaptedArgs)
               const groundedReasoning = prevToolSnippet
                 ? `Observed prior tool output: "${prevToolSnippet}". ${step.reasoning}`
                 : step.reasoning

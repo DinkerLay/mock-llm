@@ -96,7 +96,7 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
           assistantLead: `Writing the implementation to \`${dir}/${solutionPath}\`.`,
           toolName: 'write',
           args: {
-            path: `${dir}/${solutionPath}`,
+            file_path: `${dir}/${solutionPath}`,
             content: solutionCode,
           },
           // ALL agent-authored code strictly paces at configured tok/s!
@@ -207,7 +207,7 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
           reasoning: `Writing the engineering solution script \`solve_task.sh\` for "${rec.officialId}" based on the workspace inspection.`,
           assistantLead: `Writing solution script to \`${dir}/solve_task.sh\`.`,
           toolName: 'write',
-          args: { path: `${dir}/solve_task.sh`, content: solveSh },
+          args: { file_path: `${dir}/solve_task.sh`, content: solveSh },
           paceArgs: true,
         })
         steps.push({
@@ -353,7 +353,7 @@ fi`,
             assistantLead: `Writing unified patch to \`${dir}/.swe_fix.patch\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/.swe_fix.patch`,
+              file_path: `${dir}/.swe_fix.patch`,
               content: goldPatch,
             },
             paceArgs: true,
@@ -423,7 +423,7 @@ function compileSciCodeMultiTurn(rec: SyncedTaskRecord): GoldScenario {
             assistantLead: `Writing Step 1 implementation to \`${dir}/scicode_sol.py\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/scicode_sol.py`,
+              file_path: `${dir}/scicode_sol.py`,
               content: `${preamble.trimEnd()}\n\n${stepCode.trimEnd()}\n`,
             },
             paceArgs: true,
@@ -434,7 +434,7 @@ function compileSciCodeMultiTurn(rec: SyncedTaskRecord): GoldScenario {
             assistantLead: `Appending Step ${idx + 1} function to \`${dir}/scicode_sol.py\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/step_${idx + 1}.py`,
+              file_path: `${dir}/step_${idx + 1}.py`,
               content: `${stepCode.trimEnd()}\n`,
             },
             paceArgs: true,
@@ -500,7 +500,7 @@ function compileDesign2Code(rec: SyncedTaskRecord): GoldScenario {
           reasoning: `Authoring the complete HTML/CSS layout for Design2Code page "${rec.officialId}" in \`${dir}/index.html\`.`,
           assistantLead: `Writing webpage source to \`${dir}/index.html\`.`,
           toolName: 'write',
-          args: { path: `${dir}/index.html`, content: htmlCode },
+          args: { file_path: `${dir}/index.html`, content: htmlCode },
           paceArgs: true,
         },
         {
@@ -714,7 +714,7 @@ function compileSearchSynthesis(rec: SyncedTaskRecord): GoldScenario {
             assistantLead: `Writing cited research synthesis to \`${dir}/research_report.md\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/research_report.md`,
+              file_path: `${dir}/research_report.md`,
               content: synthesisMd,
             },
             paceArgs: true,

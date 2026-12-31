@@ -185,14 +185,14 @@ echo "SEEDED_OK"`,
             reasoning: 'Reading `dag/graph.py` to inspect the buggy implementation before applying a deterministic Kahn heap-based topological sort.',
             assistantLead: 'Inspecting `dag/graph.py`.',
             toolName: 'read',
-            args: { path: `${dir}/dag/graph.py` },
+            args: { file_path: `${dir}/dag/graph.py` },
           },
           {
             reasoning: 'Replacing `topo_sort` with a deterministic heapq Kahn algorithm that tracks in-degrees and raises `CycleError` when processed nodes are fewer than total nodes.',
             assistantLead: 'Fixing `dag/graph.py` with deterministic Kahn topological sort and cycle check.',
             toolName: 'write',
             args: {
-              path: `${dir}/dag/graph.py`,
+              file_path: `${dir}/dag/graph.py`,
               content: `import heapq
 
 class CycleError(ValueError):
@@ -387,7 +387,7 @@ echo "${marker}"`,
             assistantLead: `Creating \`${dir}/index.html\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/index.html`,
+              file_path: `${dir}/index.html`,
               content: `<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -472,15 +472,15 @@ echo "${marker}"`,
             assistantLead: 'Switching dashboard palette to light theme.',
             toolName: 'edit',
             args: {
-              path: `${dir}/index.html`,
-              oldString: `<html lang="en" data-theme="dark">
+              file_path: `${dir}/index.html`,
+              old_string: `<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Cluster Telemetry — ${userTag.replace(/[&<>"']/g, '')} (${runId})</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --accent: #38bdf8; --border: #334155; }`,
-              newString: `<html lang="en" data-theme="light">
+              new_string: `<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -494,9 +494,9 @@ echo "${marker}"`,
             assistantLead: 'Adding `toCsv()` helper inside the inline script.',
             toolName: 'edit',
             args: {
-              path: `${dir}/index.html`,
-              oldString: '    function filterNodes(q) {\n      return NODES.filter((n) => n.id.includes(q) || n.role.includes(q));\n    }',
-              newString:
+              file_path: `${dir}/index.html`,
+              old_string: '    function filterNodes(q) {\n      return NODES.filter((n) => n.id.includes(q) || n.role.includes(q));\n    }',
+              new_string:
                 '    function filterNodes(q) {\n      return NODES.filter((n) => n.id.includes(q) || n.role.includes(q));\n    }\n    function toCsv(rows = NODES) {\n      return ["id,role,cpu", ...rows.map((r) => `${r.id},${r.role},${r.cpu}`)].join("\\n");\n    }',
             },
           },
@@ -646,7 +646,7 @@ echo "${marker}"`,
             assistantLead: `Writing \`${dir}/lru.py\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/lru.py`,
+              file_path: `${dir}/lru.py`,
               content: `from collections import OrderedDict
 import time
 
@@ -760,7 +760,7 @@ echo "${marker}"`,
             assistantLead: `Loading the SEC 10-K excerpt into \`${dir}/filing_10k.md\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/filing_10k.md`,
+              file_path: `${dir}/filing_10k.md`,
               content: `# ACME Cloud Infrastructure Corp — FY2025 Form 10-K Excerpt
 
 ## Consolidated Statements of Operations (in $ millions)
@@ -784,7 +784,7 @@ Notes: Gross margin expansion was driven by multi-tenant compute density improve
             reasoning: 'Reading the 10-K filing to extract the exact line items before computing ratios.',
             assistantLead: 'Inspecting revenue and profit rows from `filing_10k.md`.',
             toolName: 'read',
-            args: { path: `${dir}/filing_10k.md` },
+            args: { file_path: `${dir}/filing_10k.md` },
           },
           {
             reasoning: 'Computing exact YoY revenue growth and gross margin via Python Decimal arithmetic to prevent floating-point hallucination.',
@@ -877,7 +877,7 @@ echo "${marker}"`,
             assistantLead: `Materializing offline search snippets in \`${dir}/search_results.json\`.`,
             toolName: 'write',
             args: {
-              path: `${dir}/search_results.json`,
+              file_path: `${dir}/search_results.json`,
               content: JSON.stringify(
                 [
                   { id: 'doc-1', title: 'Legacy Single-Node Notes', snippet: 'The old single-VM staging server ran in us-east1 with 2 vCPU and had 82% pass rate under synthetic burst.' },

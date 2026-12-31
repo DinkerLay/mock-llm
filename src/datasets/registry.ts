@@ -393,12 +393,16 @@ export function parseCategoryWeights(raw: string): Partial<Record<CategoryId, nu
       throw new Error(`Invalid weight entry "${pair}". Expected format: category=number (e.g. finance=0.3,swe-repo=0.2)`)
     }
     const cat = pair.slice(0, eq).trim() as CategoryId
-    const num = Number(pair.slice(eq + 1).trim())
+    const valRaw = pair.slice(eq + 1).trim()
+    if (valRaw.length === 0) {
+      throw new Error(`Invalid empty weight value for category "${cat}" in "${pair}"`)
+    }
+    const num = Number(valRaw)
     if (!(ALL_CATEGORIES as readonly string[]).includes(cat)) {
       throw new Error(`Unknown category "${cat}" in weights. Valid categories: ${ALL_CATEGORIES.join(', ')}`)
     }
     if (!Number.isFinite(num) || num < 0) {
-      throw new Error(`Invalid non-negative weight for category "${cat}": "${pair.slice(eq + 1)}"`)
+      throw new Error(`Invalid non-negative weight for category "${cat}": "${valRaw}"`)
     }
     weights[cat] = num
   }
@@ -426,6 +430,19 @@ function shuffleWithRng<T>(items: readonly T[], rng: () => number): T[] {
   return arr
 }
 
+function resolveContainedCatalogFile(catalogDir: string, relFile: string): string {
+  if (path.isAbsolute(relFile)) {
+    throw new Error(`Manifest dataFile "${relFile}" must be a relative path inside catalogDir`)
+  }
+  const base = path.resolve(catalogDir)
+  const resolved = path.resolve(base, relFile)
+  const rel = path.relative(base, resolved)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Manifest dataFile "${relFile}" escapes catalogDir "${base}"`)
+  }
+  return resolved
+}
+
 export class ScenarioCatalog {
   readonly profile: ProfileId
   readonly catalogDir: string
@@ -442,8 +459,9 @@ export class ScenarioCatalog {
     this.catalogDir = options.catalogDir ?? DEFAULT_CATALOG_DIR
     this.manifest = loadManifest(this.catalogDir)
 
+    const hasExplicitDatasets = Boolean(options.datasets && options.datasets.length > 0)
     const enabledDatasets = resolveEnabledDatasets(this.profile, options.datasets, options.categories)
-    const enabledCategories = resolveEnabledCategories(this.profile, options.categories)
+    const enabledCategories = resolveEnabledCategories(this.profile, options.datasets, options.categories)
 
     const allLoaded: GoldScenario[] = []
     const datasetLoadedCounts = new Map<DatasetId, number>()
@@ -454,9 +472,7 @@ export class ScenarioCatalog {
       if (meta.id === 'builtin-starter') continue
       const summary = this.manifest?.datasets?.[meta.id]
       const dataPath = summary?.dataFile
-        ? path.isAbsolute(summary.dataFile)
-          ? summary.dataFile
-          : path.join(this.catalogDir, summary.dataFile)
+        ? resolveContainedCatalogFile(this.catalogDir, summary.dataFile)
         : path.join(this.catalogDir, `${meta.id}.json.gz`)
       const fileExists = fs.existsSync(dataPath)
       datasetAvailable.set(meta.id, fileExists && (summary ? summary.verifiedCount > 0 : true))
@@ -479,13 +495,19 @@ export class ScenarioCatalog {
     }
 
     // 2. Built-in starter scenarios: always available zero-download!
-    //    Included when explicitly selected OR as gap-filler for selected categories with 0 synced tasks
-    //    (unless includeBuiltinStarter === false).
+    //    - Explicitly included when `builtin-starter` is selected or `profile === 'starter'`.
+    //    - Auto gap-fills missing categories ONLY when `--datasets` was NOT explicitly restricted
+    //      (unless caller explicitly opted in with `includeBuiltinStarter: true`).
     datasetAvailable.set('builtin-starter', true)
     const starterScenarios = buildBuiltinStarterScenarios()
     const categoriesWithSynced = new Set(allLoaded.map((s) => s.category))
     const includeStarterExplicit = enabledDatasets.has('builtin-starter') || this.profile === 'starter'
-    const allowStarterFallback = options.includeBuiltinStarter !== false
+    const allowStarterFallback =
+      options.includeBuiltinStarter === true
+        ? true
+        : options.includeBuiltinStarter === false
+          ? false
+          : !hasExplicitDatasets
 
     let starterAdded = 0
     for (const s of starterScenarios) {
@@ -561,7 +583,7 @@ export class ScenarioCatalog {
       } else if (weightSum > 0) {
         normalized[c] = Math.round(((rawWeights[c] || 0) / weightSum) * 10000) / 10000
       } else {
-        normalized[c] = Math.round((1 / activeCats.length) * 10000) / 10000
+        normalized[c] = 0
       }
     }
     this.effectiveWeights = normalized
@@ -595,17 +617,29 @@ export class ScenarioCatalog {
 
   listDescriptors(filter?: {
     datasetId?: DatasetId
+    datasetIds?: readonly DatasetId[]
     category?: CategoryId
+    categories?: readonly CategoryId[]
     domain?: 'coding' | 'non-coding'
     offset?: number
     limit?: number
   }): { total: number; items: ScenarioDescriptor[] } {
     let list = this.scenarios
-    if (filter?.datasetId) list = list.filter((s) => s.datasetId === filter.datasetId)
-    if (filter?.category) list = list.filter((s) => s.category === filter.category)
+    if (filter?.datasetIds && filter.datasetIds.length > 0) {
+      const dsSet = new Set(filter.datasetIds)
+      list = list.filter((s) => dsSet.has(s.datasetId))
+    } else if (filter?.datasetId) {
+      list = list.filter((s) => s.datasetId === filter.datasetId)
+    }
+    if (filter?.categories && filter.categories.length > 0) {
+      const catSet = new Set(filter.categories)
+      list = list.filter((s) => catSet.has(s.category))
+    } else if (filter?.category) {
+      list = list.filter((s) => s.category === filter.category)
+    }
     if (filter?.domain) list = list.filter((s) => s.domain === filter.domain)
-    const offset = Math.max(0, filter?.offset ?? 0)
-    const limit = Math.max(1, Math.min(2000, filter?.limit ?? 200))
+    const offset = Math.max(0, Number.isFinite(filter?.offset) ? Math.floor(filter!.offset!) : 0)
+    const limit = Math.max(1, Math.min(2000, Number.isFinite(filter?.limit) ? Math.floor(filter!.limit!) : 200))
     return {
       total: list.length,
       items: list.slice(offset, offset + limit).map((s) => this.toDescriptor(s)),
@@ -644,18 +678,23 @@ export class ScenarioCatalog {
         }
       }
     } else {
-      // Weighted by category while rotating through shuffled decks per category so duplicates are minimized
+      // Weighted by category while rotating through shuffled decks per category so duplicates are minimized.
+      // Strictly exclude any category with effective weight <= 0!
       const decks = new Map<CategoryId, { items: GoldScenario[]; cursor: number }>()
       for (const sc of pool) {
+        if ((this.effectiveWeights[sc.category] ?? 0) <= 0) continue
         const cur = decks.get(sc.category)
         if (cur) cur.items.push(sc)
         else decks.set(sc.category, { items: [sc], cursor: 0 })
+      }
+      if (decks.size === 0) {
+        throw new Error('No enabled scenarios have positive category weight for weighted sampling')
       }
       for (const d of decks.values()) {
         d.items = shuffleWithRng(d.items, rng)
       }
       const activeCats = [...decks.keys()]
-      const rawW = activeCats.map((c) => Math.max(0.001, this.effectiveWeights[c] || 0.1))
+      const rawW = activeCats.map((c) => this.effectiveWeights[c]!)
       const totalW = rawW.reduce((a, b) => a + b, 0)
       const cum: Array<{ cat: CategoryId; hi: number }> = []
       let acc = 0
@@ -664,7 +703,7 @@ export class ScenarioCatalog {
         cum.push({ cat: activeCats[i]!, hi: acc })
       }
 
-      // Guarantee every active category appears at least once when count >= activeCats.length
+      // Guarantee every positive-weight active category appears at least once when count >= activeCats.length
       const drawFromCat = (cat: CategoryId): GoldScenario => {
         const deck = decks.get(cat)!
         if (deck.cursor >= deck.items.length) {
@@ -719,7 +758,7 @@ function resolveEnabledDatasets(
   if (profile === 'starter') {
     return new Set<DatasetId>(['builtin-starter'])
   }
-  const allowedCats = resolveEnabledCategories(profile, explicitCategories)
+  const allowedCats = resolveProfileCategories(profile, explicitCategories)
   const out = new Set<DatasetId>()
   for (const d of DATASET_REGISTRY) {
     if (d.id === 'builtin-starter') continue
@@ -730,7 +769,7 @@ function resolveEnabledDatasets(
   return out
 }
 
-function resolveEnabledCategories(
+function resolveProfileCategories(
   profile: ProfileId,
   explicitCategories?: readonly CategoryId[],
 ): Set<CategoryId> {
@@ -744,6 +783,33 @@ function resolveEnabledCategories(
     return new Set<CategoryId>(['finance', 'search-synthesis', 'long-context'])
   }
   return new Set<CategoryId>(ALL_CATEGORIES)
+}
+
+function resolveEnabledCategories(
+  profile: ProfileId,
+  explicitDatasets?: readonly DatasetId[],
+  explicitCategories?: readonly CategoryId[],
+): Set<CategoryId> {
+  const baseCats = resolveProfileCategories(profile, explicitCategories)
+  if (!explicitDatasets || explicitDatasets.length === 0) {
+    return baseCats
+  }
+  // When explicit datasets are requested, restrict categories strictly to those datasets' categories
+  // intersected with the profile/category filter (never leaking unselected categories!).
+  const dsCats = new Set<CategoryId>()
+  for (const id of explicitDatasets) {
+    if (id === 'builtin-starter') {
+      for (const c of ALL_CATEGORIES) dsCats.add(c)
+    } else {
+      const meta = DATASET_BY_ID.get(id)
+      if (meta) dsCats.add(meta.category)
+    }
+  }
+  const intersected = new Set<CategoryId>()
+  for (const c of dsCats) {
+    if (baseCats.has(c)) intersected.add(c)
+  }
+  return intersected
 }
 
 function loadManifest(catalogDir: string): CatalogManifest | null {

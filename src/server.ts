@@ -57,9 +57,9 @@ const TOKENS_PER_CHUNK = 4 // ~16 chars per SSE frame -> 20ms interval @ 200 tok
 const UNPACED_CHUNK_CHARS = 8_192
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024 // 8 MiB ceiling (supports 100k+ token long-context prompts safely)
 
-const MOCK_TAG_RE = /\[MOCK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([a-zA-Z0-9_-]+)\|(\d+)\]/
-const WORK_TAG_RE = /\[WORK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([a-zA-Z0-9_-]+)\|(\d+)\]/
-const BENCH_TAG_RE = /\[BENCH\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([a-zA-Z0-9_-]+)\]/
+const MOCK_TAG_RE = /\[MOCK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\|(\d+)\]/
+const WORK_TAG_RE = /\[WORK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\|(\d+)\]/
+const BENCH_TAG_RE = /\[BENCH\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\]/
 
 type ParsedTag = {
   readonly scenarioId: string
@@ -101,14 +101,16 @@ function findLatestUserTag(messages: readonly ChatMessage[]): { tag: ParsedTag; 
   return null
 }
 
-function isAuxiliaryTitlePrompt(body: ChatCompletionRequest, messages: readonly ChatMessage[]): boolean {
-  const maxTok = body.max_tokens ?? body.max_completion_tokens
-  if (typeof maxTok === 'number' && maxTok <= 80) return true
+function isAuxiliaryTitlePrompt(_body: ChatCompletionRequest, messages: readonly ChatMessage[]): boolean {
   const systemText = messages
     .filter((m) => m.role === 'system')
     .map((m) => extractMessageText(m.content))
     .join('\n')
-  if (/create a concise title for an ai (coding-)?assistant session|generate a (concise |short )?title|summarize.*title/i.test(systemText)) {
+  if (
+    /create a concise title for an ai (coding-)?assistant session|generate a (concise |short )?session title/i.test(
+      systemText,
+    )
+  ) {
     return true
   }
   const userText = messages
@@ -405,23 +407,35 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           const dsParam = url.searchParams.get('dataset')
           const catParam = url.searchParams.get('category')
           const domainParam = url.searchParams.get('domain')
-          const offset = Number(url.searchParams.get('offset') ?? 0)
-          const limit = Number(url.searchParams.get('limit') ?? 200)
+          const offsetRaw = url.searchParams.get('offset')
+          const limitRaw = url.searchParams.get('limit')
 
-          let datasetId: DatasetId | undefined
-          if (dsParam) {
-            const parsed = parseDatasetList(dsParam)
-            datasetId = parsed[0]
+          let offset = 0
+          if (offsetRaw !== null) {
+            const parsed = Number(offsetRaw)
+            if (!Number.isInteger(parsed) || parsed < 0) {
+              throw new Error(`Invalid query parameter "offset": "${offsetRaw}" (expected non-negative integer)`)
+            }
+            offset = parsed
           }
-          let category: CategoryId | undefined
-          if (catParam) {
-            const parsed = parseCategoryList(catParam)
-            category = parsed[0]
+          let limit = 200
+          if (limitRaw !== null) {
+            const parsed = Number(limitRaw)
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 2000) {
+              throw new Error(`Invalid query parameter "limit": "${limitRaw}" (expected integer in 1..2000)`)
+            }
+            limit = parsed
           }
+          if (domainParam !== null && domainParam !== 'coding' && domainParam !== 'non-coding') {
+            throw new Error(`Invalid query parameter "domain": "${domainParam}" (expected "coding" or "non-coding")`)
+          }
+
+          const datasetIds = dsParam ? parseDatasetList(dsParam) : undefined
+          const categories = catParam ? parseCategoryList(catParam) : undefined
           const domain =
             domainParam === 'coding' || domainParam === 'non-coding' ? domainParam : undefined
 
-          const result = catalog.listDescriptors({ datasetId, category, domain, offset, limit })
+          const result = catalog.listDescriptors({ datasetIds, categories, domain, offset, limit })
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify(result))
           return
@@ -430,13 +444,34 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         // 6. Deterministic Multi-Turn Scenario Sampler for External Load Drivers
         if (pathname === '/v1/scenarios/sample' && method === 'POST') {
           const body = await readJsonBody<{
-            count?: number
-            seed?: number
-            mode?: 'weighted' | 'drain-all'
+            count?: unknown
+            seed?: unknown
+            mode?: unknown
             categories?: string[] | string
             datasets?: string[] | string
             userTag?: string
           }>(req)
+          let count = 10
+          if (body.count !== undefined) {
+            if (typeof body.count !== 'number' || !Number.isInteger(body.count) || body.count < 1 || body.count > 10_000) {
+              throw new Error(`Invalid "count": ${JSON.stringify(body.count)} (expected integer in 1..10000)`)
+            }
+            count = body.count
+          }
+          let seed = 20261231
+          if (body.seed !== undefined) {
+            if (typeof body.seed !== 'number' || !Number.isFinite(body.seed)) {
+              throw new Error(`Invalid "seed": ${JSON.stringify(body.seed)} (expected finite number)`)
+            }
+            seed = body.seed
+          }
+          let mode: 'weighted' | 'drain-all' = 'weighted'
+          if (body.mode !== undefined) {
+            if (body.mode !== 'weighted' && body.mode !== 'drain-all') {
+              throw new Error(`Invalid "mode": ${JSON.stringify(body.mode)} (expected "weighted" or "drain-all")`)
+            }
+            mode = body.mode
+          }
           const categories = Array.isArray(body.categories)
             ? parseCategoryList(body.categories.join(','))
             : typeof body.categories === 'string'
@@ -448,12 +483,12 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
               ? parseDatasetList(body.datasets)
               : undefined
           const plans = catalog.samplePlans({
-            count: Number(body.count) || 10,
-            seed: Number.isFinite(Number(body.seed)) ? Number(body.seed) : 20261231,
-            mode: body.mode === 'drain-all' ? 'drain-all' : 'weighted',
+            count,
+            seed,
+            mode,
             categories,
             datasets,
-            userTag: typeof body.userTag === 'string' ? body.userTag : 'bench',
+            userTag: typeof body.userTag === 'string' && body.userTag.length > 0 ? body.userTag : 'bench',
           })
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify({ count: plans.length, items: plans }))
@@ -466,14 +501,14 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           const body = await readJsonBody<ChatCompletionRequest>(req)
           const messages = Array.isArray(body.messages) ? body.messages : []
           const model = body.model || config.modelId
-          const stream = body.stream !== false
+          const stream = body.stream === true
           const completionId = `chatcmpl-mock-${crypto.randomBytes(8).toString('hex')}`
           const created = Math.floor(Date.now() / 1000)
 
           const promptChars = messages.reduce((sum, m) => sum + extractMessageText(m.content).length, 0)
           const promptTokens = Math.max(32, Math.round(promptChars / CHARS_PER_TOKEN))
 
-          // 7a. Fast-path auxiliary session auto-titling (runs unconditionally before tag/fault logic)
+          // 7a. Fast-path auxiliary session auto-titling (requires explicit titling prompt signature)
           if (isAuxiliaryTitlePrompt(body, messages)) {
             const stats = await sendCompletion({
               res,
@@ -557,9 +592,9 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                   tokPerSec: config.tokPerSec,
                   abortMidstream: shouldAbortMidstream,
                 })
-                if (shouldAbortMidstream) injectedMidstreamAbortCount++
+                if (stats.aborted) injectedMidstreamAbortCount++
                 if (cached.response.tool_calls?.length) toolCallsEmitted += cached.response.tool_calls.length
-                recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, true)
+                recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
               } finally {
                 activeStreams = Math.max(0, activeStreams - 1)
               }
@@ -605,7 +640,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                 abortMidstream: false,
               })
               if (upstream.tool_calls?.length) toolCallsEmitted += upstream.tool_calls.length
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, true)
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
             } finally {
               activeStreams = Math.max(0, activeStreams - 1)
             }
@@ -637,8 +672,8 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                 tokPerSec: config.tokPerSec,
                 abortMidstream: shouldAbortMidstream,
               })
-              if (shouldAbortMidstream) injectedMidstreamAbortCount++
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, true)
+              if (stats.aborted) injectedMidstreamAbortCount++
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
             } finally {
               activeStreams = Math.max(0, activeStreams - 1)
             }
@@ -718,8 +753,8 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                 tokPerSec: config.tokPerSec,
                 abortMidstream: shouldAbortMidstream,
               })
-              if (shouldAbortMidstream) injectedMidstreamAbortCount++
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, true)
+              if (stats.aborted) injectedMidstreamAbortCount++
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
             } else {
               const allToolText = toolMessages.map((m) => extractMessageText(m.content)).join('\n')
               const verification = turn.verifyToolOutputs(tag.runId, allToolText, promptText)
@@ -740,8 +775,8 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                 tokPerSec: config.tokPerSec,
                 abortMidstream: shouldAbortMidstream,
               })
-              if (shouldAbortMidstream) injectedMidstreamAbortCount++
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, true)
+              if (stats.aborted) injectedMidstreamAbortCount++
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
             }
           } finally {
             activeStreams = Math.max(0, activeStreams - 1)
@@ -808,7 +843,7 @@ async function sendCompletion(p: {
   ttftMs: number
   tokPerSec: number
   abortMidstream: boolean
-}): Promise<{ completionTokens: number; pacedTokens: number; streamSec: number }> {
+}): Promise<{ completionTokens: number; pacedTokens: number; streamSec: number; aborted: boolean }> {
   const hasTools = Array.isArray(p.toolCalls) && p.toolCalls.length > 0
   const finishReason = hasTools ? 'tool_calls' : 'stop'
   const paceArgs = p.paceArgs !== false
@@ -851,7 +886,7 @@ async function sendCompletion(p: {
         },
       }),
     )
-    return { completionTokens, pacedTokens: completionTokens, streamSec: 0.01 }
+    return { completionTokens, pacedTokens: 0, streamSec: 0, aborted: false }
   }
 
   p.res.writeHead(200, {
@@ -890,9 +925,10 @@ async function sendCompletion(p: {
     })
     sentRole = true
     framesEmitted++
-    if (!ok || maybeAbort()) {
+    const aborted = maybeAbort()
+    if (!ok || aborted) {
       const em = Math.max(1, Math.round(pacer.tokensEmitted))
-      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted }
     }
     await pacer.pace(chunk)
   }
@@ -914,9 +950,10 @@ async function sendCompletion(p: {
     })
     sentRole = true
     framesEmitted++
-    if (!ok || maybeAbort()) {
+    const aborted = maybeAbort()
+    if (!ok || aborted) {
       const em = Math.max(1, Math.round(pacer.tokensEmitted))
-      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted }
     }
     await pacer.pace(chunk)
   }
@@ -954,9 +991,10 @@ async function sendCompletion(p: {
       })
       sentRole = true
       framesEmitted++
-      if (!okFirst || maybeAbort()) {
+      const abortedFirst = maybeAbort()
+      if (!okFirst || abortedFirst) {
         const em = Math.max(1, Math.round(pacer.tokensEmitted))
-        return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+        return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted: abortedFirst }
       }
       if (paceArgs) await pacer.pace(tc.function.name + firstArg)
 
@@ -976,9 +1014,10 @@ async function sendCompletion(p: {
           ],
         })
         framesEmitted++
-        if (!ok || maybeAbort()) {
+        const aborted = maybeAbort()
+        if (!ok || aborted) {
           const em = Math.max(1, Math.round(pacer.tokensEmitted))
-          return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+          return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted }
         }
         if (paceArgs) await pacer.pace(chunk)
       }
@@ -1006,5 +1045,5 @@ async function sendCompletion(p: {
     p.res.write('data: [DONE]\n\n')
     p.res.end()
   }
-  return { completionTokens: finalCompletionTokens, pacedTokens, streamSec: pacer.elapsedSec }
+  return { completionTokens: finalCompletionTokens, pacedTokens, streamSec: pacer.elapsedSec, aborted: false }
 }

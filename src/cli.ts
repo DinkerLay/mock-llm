@@ -57,9 +57,49 @@ function parseFlags(argv: readonly string[]): Record<string, string | boolean> {
 
 function flagStr(flags: Record<string, string | boolean>, key: string, envKey?: string): string | undefined {
   const v = flags[key]
-  if (typeof v === 'string' && v.length > 0) return v
-  if (envKey && process.env[envKey]) return process.env[envKey]
+  if (typeof v === 'string') return v
+  if (v === true) {
+    throw new Error(`Flag "--${key}" requires a value (e.g. --${key}=...)`)
+  }
+  if (envKey && process.env[envKey] !== undefined && process.env[envKey] !== '') {
+    return process.env[envKey]
+  }
   return undefined
+}
+
+function parseNumberFlag(
+  flags: Record<string, string | boolean>,
+  key: string,
+  envKey: string,
+  fallback: number,
+  bounds: { min: number; max: number; integer?: boolean },
+): number {
+  const raw = flagStr(flags, key, envKey)
+  if (raw === undefined) return fallback
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    throw new Error(`Invalid empty numeric value for "--${key}"`)
+  }
+  const num = Number(trimmed)
+  if (!Number.isFinite(num) || (bounds.integer && !Number.isInteger(num)) || num < bounds.min || num > bounds.max) {
+    throw new Error(
+      `Invalid "--${key}=${raw}": expected ${bounds.integer ? 'integer' : 'number'} in [${bounds.min}, ${bounds.max}]`,
+    )
+  }
+  return num
+}
+
+function redactUrlForLog(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl)
+    if (u.username || u.password) {
+      u.username = ''
+      u.password = ''
+    }
+    return u.toString()
+  } catch {
+    return '<invalid-url>'
+  }
 }
 
 function printHelp(): void {
@@ -119,10 +159,13 @@ async function cmdDatasets(argv: readonly string[]): Promise<void> {
   console.log('-'.repeat(110))
   for (const s of catalog.datasetStatuses) {
     const m = s.metadata
-    const syncedStr = s.available ? String(s.loadedScenarios) : 'not-sync'
+    const isStarter = m.id === 'builtin-starter'
+    const catLabel = isStarter ? 'all-8' : m.category
+    const domLabel = isStarter ? 'mixed' : m.domain
+    const syncedStr = isStarter ? `${s.totalUpstream} built` : s.available ? String(s.loadedScenarios) : 'not-sync'
     const c5Str = s.available ? (s.c5Falsified ? 'PASS' : 'NO') : '-'
     console.log(
-      `${m.id.padEnd(24)} ${m.category.padEnd(17)} ${m.domain.padEnd(11)} ${syncedStr.padEnd(8)} ${c5Str.padEnd(5)} ${m.license.padEnd(12)} ${m.name}`,
+      `${m.id.padEnd(24)} ${catLabel.padEnd(17)} ${domLabel.padEnd(11)} ${syncedStr.padEnd(8)} ${c5Str.padEnd(5)} ${m.license.padEnd(12)} ${m.name}`,
     )
   }
   console.log(`\nTotal registered datasets: ${DATASET_REGISTRY.length} | Loaded scenarios ready now: ${catalog.scenarios.length}`)
@@ -153,10 +196,10 @@ async function cmdSync(argv: readonly string[]): Promise<void> {
 async function cmdServe(argv: readonly string[]): Promise<void> {
   const flags = parseFlags(argv)
   const host = flagStr(flags, 'host', 'MOCK_LLM_HOST') ?? '0.0.0.0'
-  const port = Number(flagStr(flags, 'port', 'MOCK_LLM_PORT') ?? 4900)
+  const port = parseNumberFlag(flags, 'port', 'MOCK_LLM_PORT', 4900, { min: 0, max: 65535, integer: true })
   const modelId = flagStr(flags, 'model', 'MOCK_LLM_MODEL') ?? 'mock-llm-v1'
-  const ttftMs = Number(flagStr(flags, 'ttft-ms', 'MOCK_LLM_TTFT_MS') ?? 320)
-  const tokPerSec = Number(flagStr(flags, 'tok-per-sec', 'MOCK_LLM_TOK_PER_SEC') ?? 200)
+  const ttftMs = parseNumberFlag(flags, 'ttft-ms', 'MOCK_LLM_TTFT_MS', 320, { min: 0, max: 60_000 })
+  const tokPerSec = parseNumberFlag(flags, 'tok-per-sec', 'MOCK_LLM_TOK_PER_SEC', 200, { min: 0, max: 100_000 })
   const catalogDir = flagStr(flags, 'catalog-dir', 'MOCK_LLM_CATALOG_DIR') ?? DEFAULT_CATALOG_DIR
 
   const rawProfile = flagStr(flags, 'profile', 'MOCK_LLM_PROFILE')
@@ -173,12 +216,30 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
 
   const cassettePath = flagStr(flags, 'cassette', 'MOCK_LLM_CASSETTE')
   const recordUpstreamUrl = flagStr(flags, 'record-upstream', 'MOCK_LLM_RECORD_UPSTREAM')
+  if (recordUpstreamUrl) {
+    const parsedUrl = new URL(recordUpstreamUrl)
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(`Invalid "--record-upstream" protocol "${parsedUrl.protocol}": only http: and https: are supported`)
+    }
+  }
   const recordKeyEnv = flagStr(flags, 'record-api-key-env', 'MOCK_LLM_RECORD_API_KEY_ENV')
-  const recordApiKey = recordKeyEnv ? process.env[recordKeyEnv] : process.env.MOCK_LLM_RECORD_API_KEY
+  let recordApiKey: string | undefined
+  if (recordKeyEnv) {
+    const envVal = process.env[recordKeyEnv]
+    if (!envVal) {
+      throw new Error(`Environment variable "${recordKeyEnv}" specified by --record-api-key-env is not set or empty`)
+    }
+    recordApiKey = envVal
+  } else {
+    recordApiKey = process.env.MOCK_LLM_RECORD_API_KEY
+  }
 
-  const rate429 = Number(flagStr(flags, 'fault-429', 'MOCK_LLM_FAULT_429') ?? 0)
-  const rate503 = Number(flagStr(flags, 'fault-503', 'MOCK_LLM_FAULT_503') ?? 0)
-  const rateMidstreamAbort = Number(flagStr(flags, 'fault-midstream', 'MOCK_LLM_FAULT_MIDSTREAM') ?? 0)
+  const rate429 = parseNumberFlag(flags, 'fault-429', 'MOCK_LLM_FAULT_429', 0, { min: 0, max: 1 })
+  const rate503 = parseNumberFlag(flags, 'fault-503', 'MOCK_LLM_FAULT_503', 0, { min: 0, max: 1 })
+  const rateMidstreamAbort = parseNumberFlag(flags, 'fault-midstream', 'MOCK_LLM_FAULT_MIDSTREAM', 0, { min: 0, max: 1 })
+  if (rate429 + rate503 > 1) {
+    throw new Error(`Invalid fault probabilities: --fault-429 (${rate429}) + --fault-503 (${rate503}) exceeds 1.0`)
+  }
 
   const inst = await startMockLlmServer({
     host,
@@ -192,7 +253,7 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       categories,
       categoryWeights,
       catalogDir,
-      includeBuiltinStarter: flags['no-builtin-starter'] ? false : true,
+      ...(flags['no-builtin-starter'] ? { includeBuiltinStarter: false } : {}),
     },
     faults:
       rate429 > 0 || rate503 > 0 || rateMidstreamAbort > 0
@@ -215,7 +276,7 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
   console.log(`[mock-llm] loaded datasets: ${activeDs}`)
   if (cassettePath) {
     console.log(
-      `[mock-llm] cassette=${cassettePath} (${recordUpstreamUrl ? `record+replay via ${recordUpstreamUrl}` : 'offline replay'})`,
+      `[mock-llm] cassette=${cassettePath} (${recordUpstreamUrl ? `record+replay via ${redactUrlForLog(recordUpstreamUrl)}` : 'offline replay'})`,
     )
   }
 

@@ -9,7 +9,7 @@
 - Implement `trace-compiler.ts`: deterministically compiles any synced dataset item (`swe-bench-verified`, `terminal-bench-*`, `scicode`, `bigcodebench`, `ds-1000`, `design2code`, `humaneval-plus`, `mbpp-plus`, `aider-polyglot`, `convfinqa`, `docfinqa`, `deepresearch-9k`, `hotpotqa`, `aa-lcr`) into multi-turn `GoldScenario` traces.
 - Implement `cassette.ts`: Record & Replay proxy cassette manager (content-addressed + sequence fallback `.jsonl` format).
 - Implement `server.ts`: OpenAI/DeepSeek streaming SSE (`reasoning_content`, `content`, chunked `tool_calls`, `usage`), monotonic-clock `tok/s` pacer, TTFT jitter, seeded fault injection, `/health`, `/v1/models`, `/v1/datasets`, `/v1/scenarios`, `/v1/scenarios/sample`, `/metrics`.
-- Implement `cli.ts`: `serve`, `datasets`, `sync`, `verify`.
+- Implement `cli.ts`: `serve`, `datasets`, `sync`.
 
 ## Batch 3: Selectable Public Dataset Sync & C5 Real-Sandbox Probe (`scripts/sync_datasets.py`)
 - Implement modular Python sync CLI supporting `--list`, `--datasets=...`, `--categories=...`, `--profile=...`, `--limit-per-dataset=...`, `--swe-repos-dir=...`.

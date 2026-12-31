@@ -9,6 +9,9 @@ import { performance } from 'node:perf_hooks'
 import { test } from 'node:test'
 import {
   ALL_CATEGORIES,
+  CassetteStore,
+  compileSyncedRecord,
+  computeRequestFingerprint,
   parseCategoryList,
   parseCategoryWeights,
   parseDatasetList,
@@ -17,6 +20,7 @@ import {
   validateProfile,
   type SampledScenarioPlan,
 } from '../src/index.js'
+import { assertSafeRelPath } from '../src/trace-compiler.js'
 
 interface ParsedSseResult {
   reasoning: string
@@ -559,5 +563,191 @@ test('6. Synced Public Datasets End-to-End Execution Round-Trip (when data/catal
     await inst.close()
     await fsp.rm(tmpWork, { recursive: true, force: true })
   }
+})
+
+test('7. Round-1 L2 Review C5 Regressions (P0-2/P0-3/P0-5/P1-1/P1-3/P1-4/P1-5/P2-3)', async () => {
+  // P0-2: Contradictory profile + datasets throws loudly instead of leaking builtin-starter
+  assert.throws(() => new ScenarioCatalog({ profile: 'coding', datasets: ['convfinqa'] }), /No scenarios loaded/)
+
+  // P0-2: Explicit --datasets with synced files does NOT leak unselected builtin-starter categories
+  const catalogDir = path.resolve(process.cwd(), 'data/catalog')
+  if (fs.existsSync(path.join(catalogDir, 'convfinqa.json.gz')) && fs.existsSync(path.join(catalogDir, 'hotpotqa.json.gz'))) {
+    const finSearch = new ScenarioCatalog({
+      catalogDir,
+      datasets: ['convfinqa', 'hotpotqa'],
+      categoryWeights: parseCategoryWeights('finance=0.6,search-synthesis=0.4'),
+    })
+    assert.deepEqual(
+      [...finSearch.byCategory.keys()].sort(),
+      ['finance', 'search-synthesis'],
+      'Explicit --datasets leaked unselected categories',
+    )
+    assert.equal(finSearch.effectiveWeights.finance, 0.6)
+    assert.equal(finSearch.effectiveWeights['search-synthesis'], 0.4)
+  }
+
+  // P0-3: Zero-weight category MUST NEVER be sampled in weighted mode; all-zero throws loudly
+  const zeroWCat = new ScenarioCatalog({
+    profile: 'starter',
+    categories: ['finance', 'coding'],
+    categoryWeights: parseCategoryWeights('finance=0,coding=1'),
+  })
+  const weightedSample = zeroWCat.samplePlans({ count: 50, seed: 1, mode: 'weighted' })
+  assert.equal(weightedSample.filter((p) => p.category === 'finance').length, 0)
+  assert.equal(weightedSample.filter((p) => p.category === 'coding').length, 50)
+  const allZero = new ScenarioCatalog({
+    profile: 'starter',
+    categories: ['finance', 'coding'],
+    categoryWeights: parseCategoryWeights('finance=0,coding=0'),
+  })
+  assert.throws(() => allZero.samplePlans({ count: 5, seed: 1, mode: 'weighted' }), /positive category weight/)
+
+  // P1-4: Empty weight value throws instead of coercing to 0
+  assert.throws(() => parseCategoryWeights('finance='), /empty weight/i)
+
+  // P1-1: Path traversal rejected, Python injection neutralised, and regex escape-after-slice safe
+  assert.throws(() => assertSafeRelPath('../../etc/passwd'), /traversal/)
+  assert.throws(() => assertSafeRelPath('foo\0bar'), /NUL/)
+  const finRec = compileSyncedRecord({
+    id: 'convfinqa:inj_test',
+    officialId: 'inj_test',
+    datasetId: 'convfinqa',
+    category: 'finance',
+    domain: 'non-coding',
+    title: 'Injection Test',
+    language: 'markdown',
+    difficulty: '2-turn',
+    sourceUrl: 'https://example.com',
+    kind: 'finance-multiturn',
+    payload: {
+      documentMarkdown: '# 10-K',
+      turns: [
+        {
+          question: 'Q1',
+          program: '1+1',
+          expectedAnswer: '100" + str(__import__("os").system("echo PWNED")) + "',
+          pythonCheck: 'assert 1 + 1 == 2',
+        },
+      ],
+    },
+  })
+  const tmpWork = await fsp.mkdtemp(path.join(os.tmpdir(), 'mock-llm-reg7-'))
+  try {
+    const finSteps = finRec.turns[0]!.buildSteps('r1', 'u1')
+    const verifyStep = finSteps[finSteps.length - 1]!
+    const out = executeToolLocally(tmpWork, 'bash', verifyStep.args)
+    assert.ok(out.includes('FIN_VERIFIED_OK answer=100" + str(__import__("os").system("echo PWNED")) + "'))
+    assert.ok(!out.includes('\nPWNED\n'), 'Arbitrary Python executed via expectedAnswer!')
+
+    // RegExp slice-before-escape must never produce a dangling backslash
+    const srRec = compileSyncedRecord({
+      id: 'hotpotqa:regex_test',
+      officialId: 'regex_test',
+      datasetId: 'hotpotqa',
+      category: 'search-synthesis',
+      domain: 'non-coding',
+      title: 'Regex Test',
+      language: 'markdown',
+      difficulty: 'hard',
+      sourceUrl: 'https://example.com',
+      kind: 'search-synthesis',
+      payload: {
+        question: 'Q',
+        answer: 'ok',
+        searchQueries: ['a'.repeat(59) + '.com'],
+        snippets: [{ id: 'doc-1', title: 't', snippet: 's' }],
+        synthesisMarkdown: 'ok [doc-1]',
+      },
+    })
+    const grepStep = srRec.turns[0]!.buildSteps('r1', 'u1')[1]!
+    const pat = String(grepStep.args.pattern)
+    assert.doesNotThrow(() => new RegExp(pat), `Invalid compiled regex: ${pat}`)
+
+    // P2-3: Cassette fingerprint distinguishes tool_call_id and reports line number on corrupt JSONL
+    const fpA = computeRequestFingerprint('m', [{ role: 'tool', tool_call_id: 'call_1', content: 'ok' }])
+    const fpB = computeRequestFingerprint('m', [{ role: 'tool', tool_call_id: 'call_2', content: 'ok' }])
+    assert.notEqual(fpA, fpB)
+    const badCassette = path.join(tmpWork, 'bad.jsonl')
+    await fsp.writeFile(badCassette, '{"valid":true}\n{truncated\n', 'utf8')
+    assert.throws(() => new CassetteStore(badCassette), /:2:/)
+  } finally {
+    await fsp.rm(tmpWork, { recursive: true, force: true })
+  }
+
+  // P0-5, P1-3, P1-4, P1-5 HTTP Server tests
+  const inst = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-reg7-v1',
+    ttftMs: 5,
+    tokPerSec: 200,
+    selection: { profile: 'starter' },
+  })
+  const baseUrl = `http://127.0.0.1:${inst.port}`
+  try {
+    // P0-5: Real [MOCK|...] prompt with max_tokens=64 MUST NOT be hijacked as a title prompt
+    // P1-5: Dotted username `alice.smith` MUST match scenario tag cleanly
+    // P1-3: Omitting `stream` defaults to non-streaming JSON (OpenAI spec) & does NOT corrupt actualAvgTokPerSec
+    const sampleRes = await fetch(`${baseUrl}/v1/scenarios/sample`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ count: 1, seed: 5, categories: ['coding'], userTag: 'alice.smith' }),
+    })
+    assert.equal(sampleRes.status, 200)
+    const { items } = (await sampleRes.json()) as { items: SampledScenarioPlan[] }
+    const prompt = items[0]!.turns[0]!.prompt
+    assert.ok(prompt.includes('|alice.smith|0]'))
+
+    const compRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'mock-reg7-v1',
+        max_tokens: 64,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    })
+    assert.equal(compRes.status, 200)
+    assert.ok((compRes.headers.get('content-type') ?? '').includes('application/json'))
+    const compJson = (await compRes.json()) as { choices: Array<{ finish_reason: string; message: { tool_calls?: unknown[] } }> }
+    assert.equal(compJson.choices[0]?.finish_reason, 'tool_calls')
+    assert.ok((compJson.choices[0]?.message.tool_calls?.length ?? 0) > 0)
+
+    const hAfterNonStream = (await (await fetch(`${baseUrl}/health`)).json()) as {
+      actualAvgTokPerSec: number
+      pacedStreamsCompleted: number
+    }
+    assert.equal(hAfterNonStream.pacedStreamsCompleted, 0)
+    assert.equal(hAfterNonStream.actualAvgTokPerSec, 200)
+
+    // P1-4: Invalid HTTP query/body params return 400 loudly
+    for (const badPath of [
+      '/v1/scenarios?offset=abc',
+      '/v1/scenarios?limit=0',
+      '/v1/scenarios?domain=bogus',
+    ]) {
+      const r = await fetch(`${baseUrl}${badPath}`)
+      assert.equal(r.status, 400, `Expected 400 for ${badPath}, got ${r.status}`)
+    }
+    for (const badBody of [{ mode: 'bogus-mode' }, { count: 0 }, { count: 'abc' }, { seed: 'nope' }]) {
+      const r = await fetch(`${baseUrl}/v1/scenarios/sample`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badBody),
+      })
+      assert.equal(r.status, 400, `Expected 400 for sample body ${JSON.stringify(badBody)}, got ${r.status}`)
+    }
+  } finally {
+    await inst.close()
+  }
+
+  // P1-4: CLI rejects NaN/out-of-range numeric flags with exit code 1
+  const cliBad = spawnSync('node', ['dist/src/cli.js', 'serve', '--tok-per-sec=abc', '--port=0'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    timeout: 5000,
+  })
+  assert.notEqual(cliBad.status, 0)
+  assert.ok((cliBad.stderr ?? '').includes('Invalid "--tok-per-sec=abc"'))
 })
 

@@ -6,8 +6,8 @@
  *     real upstream endpoint, streams/reassembles the exact response (`reasoning_content`,
  *     `content`, `tool_calls`, `usage`), and appends an atomic JSONL cassette entry.
  *   - Replay mode: matches incoming requests deterministically by content-addressed
- *     SHA-256 fingerprint (with optional normalized user-turn fallback) and replays
- *     strictly paced at configured `tokPerSec` with zero upstream API cost.
+ *     SHA-256 fingerprint and replays strictly paced at configured `tokPerSec` with
+ *     zero upstream API cost.
  */
 
 import crypto from 'node:crypto'
@@ -19,6 +19,7 @@ import type { CassetteEntry } from './types.js'
 export interface NormalizedChatMsg {
   readonly role: string
   readonly content: string
+  readonly toolCallId?: string
   readonly toolCallsSignature?: string
 }
 
@@ -43,12 +44,16 @@ export function computeRequestFingerprint(
   messages: ReadonlyArray<{
     role: string
     content?: unknown
+    tool_call_id?: string
     tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>
   }>,
 ): string {
   const normalized: NormalizedChatMsg[] = messages.map((m) => ({
     role: m.role,
     content: extractMessageText(m.content).trim(),
+    ...(typeof m.tool_call_id === 'string' && m.tool_call_id.length > 0
+      ? { toolCallId: m.tool_call_id }
+      : {}),
     ...(Array.isArray(m.tool_calls) && m.tool_calls.length > 0
       ? {
           toolCallsSignature: m.tool_calls
@@ -65,7 +70,7 @@ export function computeRequestFingerprint(
 
 export class CassetteStore {
   private readonly entriesByHash = new Map<string, CassetteEntry>()
-  private readonly entriesList: CassetteEntry[] = []
+  private writeQueue: Promise<void> = Promise.resolve()
   private replayHits = 0
   private recordWrites = 0
 
@@ -79,10 +84,16 @@ export class CassetteStore {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!.trim()
       if (!line) continue
-      const parsed = JSON.parse(line) as CassetteEntry
+      let parsed: CassetteEntry
+      try {
+        parsed = JSON.parse(line) as CassetteEntry
+      } catch (err) {
+        throw new Error(
+          `Corrupt JSONL cassette at ${this.filePath}:${i + 1}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
       if (parsed && typeof parsed.fingerprint === 'string' && parsed.response) {
         this.entriesByHash.set(parsed.fingerprint, parsed)
-        this.entriesList.push(parsed)
       }
     }
   }
@@ -94,17 +105,21 @@ export class CassetteStore {
   }
 
   async append(entry: CassetteEntry): Promise<void> {
-    await fsp.mkdir(path.dirname(path.resolve(this.filePath)), { recursive: true })
-    await fsp.appendFile(this.filePath, `${JSON.stringify(entry)}\n`, 'utf8')
     this.entriesByHash.set(entry.fingerprint, entry)
-    this.entriesList.push(entry)
-    this.recordWrites++
+    const runWrite = async () => {
+      await fsp.mkdir(path.dirname(path.resolve(this.filePath)), { recursive: true })
+      await fsp.appendFile(this.filePath, `${JSON.stringify(entry)}\n`, 'utf8')
+      this.recordWrites++
+    }
+    const next = this.writeQueue.then(runWrite, runWrite)
+    this.writeQueue = next.catch(() => {})
+    await next
   }
 
   getStats() {
     return {
       filePath: this.filePath,
-      entriesLoaded: this.entriesList.length,
+      entriesLoaded: this.entriesByHash.size,
       replayHits: this.replayHits,
       recordWrites: this.recordWrites,
     }
@@ -136,7 +151,12 @@ export async function fetchUpstreamForRecord(params: {
   upstreamBaseUrl: string
   apiKey?: string
   requestBody: Record<string, unknown>
+  timeoutMs?: number
 }): Promise<UpstreamProxyResult> {
+  const parsedUrl = new URL(params.upstreamBaseUrl)
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Invalid recordUpstreamUrl protocol "${parsedUrl.protocol}": only http: and https: are supported`)
+  }
   const endpoint = `${params.upstreamBaseUrl.replace(/\/+$/, '')}/chat/completions`
   const forwardBody = { ...params.requestBody, stream: false }
   delete (forwardBody as Record<string, unknown>).stream_options
@@ -148,6 +168,7 @@ export async function fetchUpstreamForRecord(params: {
     method: 'POST',
     headers,
     body: JSON.stringify(forwardBody),
+    signal: AbortSignal.timeout(params.timeoutMs ?? 60_000),
   })
   if (!res.ok) {
     const errText = await res.text().catch(() => '')

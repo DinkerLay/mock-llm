@@ -14,6 +14,24 @@ function b64(text: string): string {
   return Buffer.from(text, 'utf8').toString('base64')
 }
 
+/** POSIX single-quote escaping safe for arbitrary strings (prevents $(), backticks, quotes). */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`
+}
+
+/** Enforce strict relative path containment (rejects `..`, NUL bytes, and absolute escapes). */
+export function assertSafeRelPath(relPath: string): string {
+  if (relPath.includes('\0')) {
+    throw new Error(`Unsafe NUL byte in relative path: "${relPath}"`)
+  }
+  const trimmed = relPath.replace(/^\/+/, '')
+  const segments = trimmed.split('/').filter((s) => s.length > 0 && s !== '.')
+  if (segments.length === 0 || segments.some((s) => s === '..')) {
+    throw new Error(`Unsafe relative path traversal rejected: "${relPath}"`)
+  }
+  return segments.join('/')
+}
+
 function asStr(v: unknown, fallback = ''): string {
   return typeof v === 'string' ? v : fallback
 }
@@ -35,7 +53,7 @@ function asRecord(v: unknown): Record<string, unknown> {
 function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
   const p = rec.payload
   const instruction = asStr(p.instruction, rec.title)
-  const solutionPath = asStr(p.solutionPath, 'solution.py')
+  const solutionPath = assertSafeRelPath(asStr(p.solutionPath, 'solution.py'))
   const solutionCode = asStr(p.solutionCode)
   const setupFiles = asRecord(p.setupFiles) // { relativePath: utf8Content }
   const verifyCmd = asStr(p.verifyCommand, 'python3 -m pytest -q')
@@ -44,8 +62,9 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
   const setupFileEntries = Object.entries(setupFiles).filter(([, v]) => typeof v === 'string') as [string, string][]
   const setupScript = setupFileEntries
     .map(([relPath, content]) => {
-      const safeRel = relPath.replace(/^\/+/, '')
-      return `mkdir -p "$(dirname "${safeRel}")" && printf '%s' '${b64(content)}' | base64 -d > "${safeRel}"`
+      const safeRel = assertSafeRelPath(relPath)
+      const qRel = shellQuote(safeRel)
+      return `mkdir -p "$(dirname -- ${qRel})" && printf '%s' '${b64(content)}' | base64 -d > ${qRel}`
     })
     .join('\n')
 
@@ -57,6 +76,7 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
       promptBody: (_runId, _userTag, dir) =>
         `[${rec.datasetId} | ${rec.language}] Solve official task \`${rec.officialId}\` inside \`${dir}\` and pass the official ${verifierLabel} test suite.\n\n${instruction.slice(0, 2400)}`,
       stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
         const steps: GoldStep[] = []
         if (setupFileEntries.length > 0) {
           steps.push({
@@ -65,7 +85,7 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
             toolName: 'bash',
             args: {
               description: `Stage official fixtures for ${rec.officialId}`,
-              command: `set -euo pipefail\nmkdir -p "${dir}"\ncd "${dir}"\n${setupScript}\necho "FIXTURE_READY"`,
+              command: `set -euo pipefail\nmkdir -p ${qDir}\ncd ${qDir}\n${setupScript}\necho "FIXTURE_READY"`,
             },
             // Fixture unpacking may contain large upstream EvalPlus test arrays -> unpaced
             paceArgs: false,
@@ -88,7 +108,7 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
           toolName: 'bash',
           args: {
             description: `Run official verifier for ${rec.officialId}`,
-            command: `set -euo pipefail\ncd "${dir}"\n${verifyCmd}\necho "${marker}"`,
+            command: `set -euo pipefail\ncd ${qDir}\n${verifyCmd}\necho ${shellQuote(marker)}`,
           },
           paceArgs: true,
         })
@@ -108,7 +128,7 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
           toolName: 'bash',
           args: {
             description: `Audit workspace artifacts for ${rec.officialId}`,
-            command: `set -euo pipefail && cd "${dir}" && wc -l "${solutionPath}" && find . -maxdepth 2 -type f | sed -n "1,20p" && echo "${marker}"`,
+            command: `set -euo pipefail && cd ${shellQuote(dir)} && wc -l -- ${shellQuote(solutionPath)} && find . -maxdepth 2 -type f | sed -n '1,20p' && echo ${shellQuote(marker)}`,
           },
           paceArgs: true,
         },
@@ -134,7 +154,7 @@ function compileCodeVerify(rec: SyncedTaskRecord): GoldScenario {
  * 2. Terminal Engineering & Scientific Terminal Workflows (`terminal-bench-*`).
  * Compiled into a 2-turn multi-step trace:
  *   Turn 1: Stage task environment -> Explore directory tree -> Stream solution script -> Run official pytest verifier.
- *   Turn 2: Sandbox isolation boundary & disk footprint audit.
+ *   Turn 2: Workspace artifact & disk footprint audit.
  */
 function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
   const p = rec.payload
@@ -147,8 +167,9 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
   const testEntries = Object.entries(testFiles).filter(([, v]) => typeof v === 'string') as [string, string][]
   const unpackTests = testEntries
     .map(([relPath, content]) => {
-      const safeRel = relPath.replace(/^\/+/, '')
-      return `mkdir -p "$(dirname "${safeRel}")" && printf '%s' '${b64(content)}' | base64 -d > "${safeRel}"`
+      const safeRel = assertSafeRelPath(relPath)
+      const qRel = shellQuote(safeRel)
+      return `mkdir -p "$(dirname -- ${qRel})" && printf '%s' '${b64(content)}' | base64 -d > ${qRel}`
     })
     .join('\n')
 
@@ -160,10 +181,11 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
       promptBody: (_runId, _userTag, dir) =>
         `[${rec.datasetId}] Solve official terminal task \`${rec.officialId}\` inside \`${dir}\`. Inspect the workspace layout, apply your engineering solution, and pass the official verifier.\n\n${instruction.slice(0, 2600)}`,
       stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
         const steps: GoldStep[] = []
         const stageCmd = envTarB64
-          ? `set -euo pipefail\nmkdir -p "${dir}"\ncd "${dir}"\nprintf '%s' '${envTarB64}' | base64 -d | tar -xzf -\n${unpackTests}\necho "ENV_STAGED"`
-          : `set -euo pipefail\nmkdir -p "${dir}"\ncd "${dir}"\n${unpackTests}\necho "ENV_STAGED"`
+          ? `set -euo pipefail\nmkdir -p ${qDir}\ncd ${qDir}\nprintf '%s' ${shellQuote(envTarB64)} | base64 -d | tar -xzf -\n${unpackTests}\necho "ENV_STAGED"`
+          : `set -euo pipefail\nmkdir -p ${qDir}\ncd ${qDir}\n${unpackTests}\necho "ENV_STAGED"`
         steps.push({
           reasoning: `Staging the official ${rec.datasetId} workspace fixtures for "${rec.officialId}".`,
           assistantLead: `Initializing workspace fixtures in \`${dir}\`.`,
@@ -177,7 +199,7 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
           toolName: 'bash',
           args: {
             description: `Explore workspace tree for ${rec.officialId}`,
-            command: `cd "${dir}" && pwd && ls -la && find . -maxdepth 2 -not -path "*/.*" | sed -n "1,40p"`,
+            command: `cd ${qDir} && pwd && ls -la && find . -maxdepth 2 -not -path "*/.*" | sed -n '1,40p'`,
           },
           paceArgs: true,
         })
@@ -194,7 +216,7 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
           toolName: 'bash',
           args: {
             description: `Execute solution and verify ${rec.officialId}`,
-            command: `set -euo pipefail\ncd "${dir}"\nbash solve_task.sh\n${testCmd}\necho "${marker}"`,
+            command: `set -euo pipefail\ncd ${qDir}\nbash solve_task.sh\n${testCmd}\necho ${shellQuote(marker)}`,
           },
           paceArgs: true,
         })
@@ -207,18 +229,21 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
       title: `Workspace Artifact & Disk Hygiene Audit (${rec.officialId})`,
       promptBody: (_runId, _userTag, dir) =>
         `Confirm the solution artifacts persisted inside \`${dir}\` and report workspace disk usage.`,
-      stepsBuilder: (_runId, _userTag, dir, marker) => [
-        {
-          reasoning: `Verifying persisted workspace artifacts and disk footprint under "${dir}".`,
-          assistantLead: `Auditing workspace artifacts and disk footprint.`,
-          toolName: 'bash',
-          args: {
-            description: `Audit workspace artifacts for ${rec.officialId}`,
-            command: `set -euo pipefail && test -d "${dir}" && test -f "${dir}/solve_task.sh" && du -sh "${dir}" && ls -la "${dir}" | head -n 20 && echo "${marker}"`,
+      stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
+        return [
+          {
+            reasoning: `Verifying persisted workspace artifacts and disk footprint under "${dir}".`,
+            assistantLead: `Auditing workspace artifacts and disk footprint.`,
+            toolName: 'bash',
+            args: {
+              description: `Audit workspace artifacts for ${rec.officialId}`,
+              command: `set -euo pipefail && test -d ${qDir} && test -f ${shellQuote(`${dir}/solve_task.sh`)} && du -sh -- ${qDir} && ls -la -- ${qDir} | head -n 20 && echo ${shellQuote(marker)}`,
+            },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-      ],
+        ]
+      },
     }),
   ]
 
@@ -245,14 +270,14 @@ function compileTerminalScript(rec: SyncedTaskRecord): GoldScenario {
 function compileSwePatch(rec: SyncedTaskRecord): GoldScenario {
   const p = rec.payload
   const repo = asStr(p.repo)
-  const repoSlug = repo.replace('/', '__')
+  const repoSlug = repo.replace(/[^a-zA-Z0-9._/-]/g, '').replace('/', '__')
   const baseCommit = asStr(p.baseCommit)
   const problemStatement = asStr(p.problemStatement, rec.title)
   const testPatch = asStr(p.testPatch)
   const goldPatch = asStr(p.goldPatch)
   const testCommand = asStr(p.testCommand, 'pytest -q')
   const patchedFiles = asStrArray(p.patchedFiles)
-  const primaryFile = patchedFiles[0] ?? 'README.md'
+  const primaryFile = assertSafeRelPath(patchedFiles[0] ?? 'README.md')
 
   const turns: GoldTurn[] = [
     makeStandardTurn({
@@ -261,47 +286,57 @@ function compileSwePatch(rec: SyncedTaskRecord): GoldScenario {
       title: `Checkout ${repo} @ ${baseCommit.slice(0, 7)}, Reproduce Failing Test & Inspect Code`,
       promptBody: (_runId, _userTag, dir) =>
         `[SWE-bench Verified | ${repo}] Investigate GitHub issue \`${rec.officialId}\` in \`${dir}\`. Checkout the repository at \`${baseCommit.slice(0, 10)}\`, reproduce the failing test case, and inspect the relevant source files.\n\n${problemStatement.slice(0, 2400)}`,
-      stepsBuilder: (_runId, _userTag, dir, marker) => [
-        {
-          reasoning: `Checking out read-only cached mirror of ${repo} at base commit ${baseCommit.slice(0, 10)} into isolated workspace "${dir}" and applying the official reproduction test patch.`,
-          assistantLead: `Preparing ${repo} at \`${baseCommit.slice(0, 10)}\` and staging reproduction test.`,
-          toolName: 'bash',
-          args: {
-            description: `Checkout ${repo} at ${baseCommit.slice(0, 10)}`,
-            command: `set -euo pipefail
-REPO_MIRROR="/opt/swe-repos/${repoSlug}.git"
+      stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
+        return [
+          {
+            reasoning: `Checking out read-only cached mirror of ${repo} at base commit ${baseCommit.slice(0, 10)} into isolated workspace "${dir}" and applying the official reproduction test patch.`,
+            assistantLead: `Preparing ${repo} at \`${baseCommit.slice(0, 10)}\` and staging reproduction test.`,
+            toolName: 'bash',
+            args: {
+              description: `Checkout ${repo} at ${baseCommit.slice(0, 10)}`,
+              command: `set -euo pipefail
+REPO_MIRROR=${shellQuote(`/opt/swe-repos/${repoSlug}.git`)}
 test -d "$REPO_MIRROR" || { echo "MISSING_SWE_REPO_MIRROR:$REPO_MIRROR"; exit 2; }
-rm -rf "${dir}"
-git clone --shared --no-checkout "$REPO_MIRROR" "${dir}" >/dev/null 2>&1
-cd "${dir}"
-git checkout --quiet "${baseCommit}"
+rm -rf -- ${qDir}
+git -c safe.directory='*' clone --shared --no-checkout "$REPO_MIRROR" ${qDir} >/dev/null 2>&1
+cd ${qDir}
+git -c safe.directory='*' checkout --quiet ${shellQuote(baseCommit)}
 printf '%s' '${b64(testPatch)}' | base64 -d > .swe_test.patch
-git apply --whitespace=nowarn .swe_test.patch
+git -c safe.directory='*' apply --whitespace=nowarn .swe_test.patch
 echo "SWE_CHECKOUT_OK"`,
+            },
+            paceArgs: false,
           },
-          paceArgs: false,
-        },
-        {
-          reasoning: `Running the failing test suite to confirm the reported bug reproduces before modifying repository code.`,
-          assistantLead: `Reproducing the reported failure in \`${repo}\`.`,
-          toolName: 'bash',
-          args: {
-            description: `Reproduce FAIL_TO_PASS failure for ${rec.officialId}`,
-            command: `cd "${dir}" && (${testCommand}) && echo "UNEXPECTED_PRE_PASS" || echo "SWE_REPRODUCED_FAIL_OK"`,
+          {
+            reasoning: `Running the failing test suite to confirm the reported bug reproduces before modifying repository code.`,
+            assistantLead: `Reproducing the reported failure in \`${repo}\`.`,
+            toolName: 'bash',
+            args: {
+              description: `Reproduce FAIL_TO_PASS failure for ${rec.officialId}`,
+              command: `set -euo pipefail
+cd ${qDir}
+if (${testCommand}); then
+  echo "UNEXPECTED_PRE_PASS"
+  exit 1
+else
+  echo "SWE_REPRODUCED_FAIL_OK"
+fi`,
+            },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-        {
-          reasoning: `Inspecting the target source file \`${primaryFile}\` implicated by the traceback.`,
-          assistantLead: `Reading \`${dir}/${primaryFile}\` to pinpoint the root cause.`,
-          toolName: 'bash',
-          args: {
-            description: `Inspect target source file ${primaryFile}`,
-            command: `set -euo pipefail && cd "${dir}" && head -n 80 "${primaryFile}" && echo "${marker}"`,
+          {
+            reasoning: `Inspecting the target source file \`${primaryFile}\` implicated by the traceback.`,
+            assistantLead: `Reading \`${dir}/${primaryFile}\` to pinpoint the root cause.`,
+            toolName: 'bash',
+            args: {
+              description: `Inspect target source file ${primaryFile}`,
+              command: `set -euo pipefail && cd ${qDir} && head -n 80 -- ${shellQuote(primaryFile)} && echo ${shellQuote(marker)}`,
+            },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-      ],
+        ]
+      },
       extraRequiredStrings: () => ['SWE_REPRODUCED_FAIL_OK'],
     }),
     makeStandardTurn({
@@ -310,34 +345,37 @@ echo "SWE_CHECKOUT_OK"`,
       title: `Apply Patch & Verify Official Test Suite Passes (${rec.officialId})`,
       promptBody: (_runId, _userTag, dir) =>
         `Now apply your fix to \`${dir}\`, confirm \`git diff --stat\`, and re-run the official test suite to verify the issue is resolved.`,
-      stepsBuilder: (_runId, _userTag, dir, marker) => [
-        {
-          reasoning: `Authoring the unified diff fix for ${patchedFiles.join(', ') || primaryFile} to resolve ${rec.officialId}.`,
-          assistantLead: `Writing unified patch to \`${dir}/.swe_fix.patch\`.`,
-          toolName: 'write',
-          args: {
-            path: `${dir}/.swe_fix.patch`,
-            content: goldPatch,
+      stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
+        return [
+          {
+            reasoning: `Authoring the unified diff fix for ${patchedFiles.join(', ') || primaryFile} to resolve ${rec.officialId}.`,
+            assistantLead: `Writing unified patch to \`${dir}/.swe_fix.patch\`.`,
+            toolName: 'write',
+            args: {
+              path: `${dir}/.swe_fix.patch`,
+              content: goldPatch,
+            },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-        {
-          reasoning: `Applying the patch cleanly with \`git apply\` and running the official test command to verify FAIL_TO_PASS now succeeds.`,
-          assistantLead: `Applying fix and running official regression tests for \`${rec.officialId}\`.`,
-          toolName: 'bash',
-          args: {
-            description: `Apply patch and verify ${rec.officialId}`,
-            command: `set -euo pipefail
-cd "${dir}"
-git apply --whitespace=nowarn .swe_fix.patch
-git diff --stat
+          {
+            reasoning: `Applying the patch cleanly with \`git apply\` and running the official test command to verify FAIL_TO_PASS now succeeds.`,
+            assistantLead: `Applying fix and running official regression tests for \`${rec.officialId}\`.`,
+            toolName: 'bash',
+            args: {
+              description: `Apply patch and verify ${rec.officialId}`,
+              command: `set -euo pipefail
+cd ${qDir}
+git -c safe.directory='*' apply --whitespace=nowarn .swe_fix.patch
+git -c safe.directory='*' diff --stat
 ${testCommand}
 echo "SWE_PATCH_PASS_OK"
-echo "${marker}"`,
+echo ${shellQuote(marker)}`,
+            },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-      ],
+        ]
+      },
       extraRequiredStrings: () => ['SWE_PATCH_PASS_OK'],
     }),
   ]
@@ -377,6 +415,7 @@ function compileSciCodeMultiTurn(rec: SyncedTaskRecord): GoldScenario {
       promptBody: (_runId, _userTag, dir) =>
         `[SciCode | ${rec.officialId} | Step ${idx + 1}/${rawSteps.length}] Continue building \`${dir}/scicode_sol.py\`.\n\n${stepPrompt.slice(0, 2200)}`,
       stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
         const steps: GoldStep[] = []
         if (idx === 0) {
           steps.push({
@@ -408,13 +447,13 @@ function compileSciCodeMultiTurn(rec: SyncedTaskRecord): GoldScenario {
           args: {
             description: `Verify SciCode ${rec.officialId} step ${idx + 1}`,
             command: `set -euo pipefail
-mkdir -p "${dir}"
-cd "${dir}"
+mkdir -p ${qDir}
+cd ${qDir}
 ${idx > 0 ? `printf '\\n' >> scicode_sol.py && cat "step_${idx + 1}.py" >> scicode_sol.py` : 'true'}
 printf '%s' '${b64(stepTestCode)}' | base64 -d > "test_step_${idx + 1}.py"
 PYTHONPATH=. python3 "test_step_${idx + 1}.py"
 echo "SCICODE_STEP_${idx + 1}_OK"
-echo "${marker}"`,
+echo ${shellQuote(marker)}`,
           },
           paceArgs: false,
         })
@@ -441,7 +480,7 @@ echo "${marker}"`,
 /**
  * 5. Design2Code Real Webpage HTML/CSS Generation (`design2code`).
  * Turn 1: Stream real official HTML/CSS webpage at 200 tok/s -> Node structural DOM/CSS verification.
- * Turn 2: Real iterative `edit` (add responsive viewport / accessibility audit badge) + re-verify!
+ * Turn 2: Real iterative HTML update adding `data-verified-page` metadata + re-verify!
  */
 function compileDesign2Code(rec: SyncedTaskRecord): GoldScenario {
   const p = rec.payload
@@ -470,10 +509,10 @@ function compileDesign2Code(rec: SyncedTaskRecord): GoldScenario {
           toolName: 'bash',
           args: {
             description: `Validate HTML/CSS structure for ${rec.officialId}`,
-            command: `set -euo pipefail && node - "${dir}/index.html" '${JSON.stringify(requiredTags)}' <<'JS'
+            command: `set -euo pipefail && node - ${shellQuote(`${dir}/index.html`)} '${b64(JSON.stringify(requiredTags))}' <<'MLLM_NODE_EOF'
 const fs = require('node:fs');
 const html = fs.readFileSync(process.argv[2], 'utf8');
-const tags = JSON.parse(process.argv[3]);
+const tags = JSON.parse(Buffer.from(process.argv[3], 'base64').toString('utf8'));
 const lower = html.toLowerCase();
 if (html.length < 150) throw new Error('HTML too short');
 if (!lower.includes('<html') && !lower.includes('<body') && !lower.includes('<div')) {
@@ -483,8 +522,8 @@ for (const t of tags) {
   if (!lower.includes('<' + t.toLowerCase())) throw new Error('Missing expected tag: ' + t);
 }
 console.log('DESIGN2CODE_DOM_OK bytes=' + html.length);
-JS
-echo "${marker}"`,
+MLLM_NODE_EOF
+echo ${shellQuote(marker)}`,
           },
           paceArgs: true,
         },
@@ -496,26 +535,29 @@ echo "${marker}"`,
       turnIndex: 1,
       title: `Iterative Accessibility & Responsive Enhancement (${rec.officialId})`,
       promptBody: (_runId, _userTag, dir) =>
-        `Add a responsive print/audit metadata tag \`data-verified-page="${rec.officialId}"\` to \`${dir}/index.html\` and verify clean HTML metrics.`,
+        `Add a responsive print/audit metadata tag (\`<meta name="x-design2code-verified" data-verified-page="${rec.officialId}" ... />\`) to \`${dir}/index.html\` and verify clean HTML metrics.`,
       stepsBuilder: (_runId, _userTag, dir, marker) => [
         {
-          reasoning: `Updating \`${dir}/index.html\` with accessibility metadata and confirming asset byte footprint.`,
+          reasoning: `Updating \`${dir}/index.html\` with \`x-design2code-verified\` / \`data-verified-page\` accessibility metadata and confirming asset byte footprint.`,
           assistantLead: `Applying iterative HTML enhancement and re-verifying \`${dir}/index.html\`.`,
           toolName: 'bash',
           args: {
             description: `Apply iterative HTML update and verify ${rec.officialId}`,
-            command: `set -euo pipefail && node - "${dir}/index.html" "${rec.officialId}" <<'JS'
+            command: `set -euo pipefail && node - ${shellQuote(`${dir}/index.html`)} '${b64(rec.officialId)}' <<'MLLM_NODE_EOF'
 const fs = require('node:fs');
 const p = process.argv[2];
-const id = process.argv[3];
+const id = Buffer.from(process.argv[3], 'base64').toString('utf8').replace(/[&<>"']/g, '');
 let html = fs.readFileSync(p, 'utf8');
-const meta = '<meta name="x-design2code-verified" content="' + id + '" />';
+const meta = '<meta name="x-design2code-verified" data-verified-page="' + id + '" content="' + id + '" />';
 html = html.includes('</head>') ? html.replace('</head>', meta + '\\n</head>') : meta + '\\n' + html;
 fs.writeFileSync(p, html, 'utf8');
-if (!fs.readFileSync(p, 'utf8').includes('x-design2code-verified')) throw new Error('Meta tag missing');
+const updated = fs.readFileSync(p, 'utf8');
+if (!updated.includes('x-design2code-verified') || !updated.includes('data-verified-page="' + id + '"')) {
+  throw new Error('Meta tag missing');
+}
 console.log('DESIGN2CODE_ITER_OK bytes=' + html.length);
-JS
-echo "${marker}"`,
+MLLM_NODE_EOF
+echo ${shellQuote(marker)}`,
           },
           paceArgs: true,
         },
@@ -561,6 +603,10 @@ function compileFinanceMultiTurn(rec: SyncedTaskRecord): GoldScenario {
           ? `[${rec.datasetId} | SEC 10-K Analysis] Review the financial filing in \`${dir}/filing_10k.md\`, verify the exact calculation in Python, and answer:\n\n**Question 1**: ${question}`
           : `[${rec.datasetId} | Follow-Up ${idx + 1}] Continuing from the same SEC 10-K filing in \`${dir}/filing_10k.md\`, compute and explain:\n\n**Question ${idx + 1}**: ${question}`,
       stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
+        const qFiling = shellQuote(`${dir}/filing_10k.md`)
+        const verifyScript = `${dir}/verify_fin_t${idx}.py`
+        const qVerifyScript = shellQuote(verifyScript)
         const steps: GoldStep[] = []
         if (idx === 0) {
           steps.push({
@@ -569,7 +615,7 @@ function compileFinanceMultiTurn(rec: SyncedTaskRecord): GoldScenario {
             toolName: 'bash',
             args: {
               description: `Stage SEC 10-K filing for ${rec.officialId}`,
-              command: `set -euo pipefail && mkdir -p "${dir}" && printf '%s' '${b64(docMarkdown)}' | base64 -d > "${dir}/filing_10k.md" && wc -l "${dir}/filing_10k.md"`,
+              command: `set -euo pipefail && mkdir -p ${qDir} && printf '%s' '${b64(docMarkdown)}' | base64 -d > ${qFiling} && wc -l -- ${qFiling}`,
             },
             paceArgs: false,
           })
@@ -579,7 +625,7 @@ function compileFinanceMultiTurn(rec: SyncedTaskRecord): GoldScenario {
             toolName: 'bash',
             args: {
               description: `Read 10-K excerpt for ${rec.officialId}`,
-              command: `head -n 60 "${dir}/filing_10k.md"`,
+              command: `head -n 60 -- ${qFiling}`,
             },
             paceArgs: true,
           })
@@ -590,11 +636,12 @@ function compileFinanceMultiTurn(rec: SyncedTaskRecord): GoldScenario {
           toolName: 'bash',
           args: {
             description: `Compute and verify financial metric for Turn ${idx + 1}`,
-            command: `set -euo pipefail && python3 - <<'PY'
-${pythonExpr}
-print("FIN_VERIFIED_OK answer=${expectedAnswer.replace(/'/g, '')}")
-PY
-echo "${marker}"`,
+            command: `set -euo pipefail
+mkdir -p ${qDir}
+printf '%s' '${b64(pythonExpr)}' | base64 -d > ${qVerifyScript}
+python3 -- ${qVerifyScript}
+python3 -c 'import base64, sys; print("FIN_VERIFIED_OK answer=" + base64.b64decode(sys.argv[1]).decode("utf8"))' '${b64(expectedAnswer)}'
+echo ${shellQuote(marker)}`,
           },
           paceArgs: true,
         })
@@ -630,9 +677,10 @@ function compileSearchSynthesis(rec: SyncedTaskRecord): GoldScenario {
   const snippets = Array.isArray(p.snippets) ? (p.snippets as Array<Record<string, unknown>>) : []
   const synthesisMd = asStr(p.synthesisMarkdown)
 
+  // Slice BEFORE regex-escaping so a trailing backslash can never be split mid-escape!
   const queryRegex = (searchQueries[0] || answer || 'summary')
-    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     .slice(0, 60)
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
   const turns: GoldTurn[] = [
     makeStandardTurn({
@@ -641,53 +689,56 @@ function compileSearchSynthesis(rec: SyncedTaskRecord): GoldScenario {
       title: `Search Corpus & Synthesize Cited Research Report (${rec.officialId})`,
       promptBody: (_runId, _userTag, dir) =>
         `[${rec.datasetId} | Multi-Hop Search Synthesis] Search the offline search-result bundle in \`${dir}/corpus.json\`, filter distractors, answer the research query with exact source citations, and write \`${dir}/research_report.md\`.\n\n**Query**: ${question}`,
-      stepsBuilder: (_runId, _userTag, dir, marker) => [
-        {
-          reasoning: `Materializing the offline multi-hop search corpus (${snippets.length} candidate results) into \`${dir}/corpus.json\`.`,
-          assistantLead: `Loading search results bundle into \`${dir}/corpus.json\`.`,
-          toolName: 'bash',
-          args: {
-            description: `Stage offline search corpus for ${rec.officialId}`,
-            command: `set -euo pipefail && mkdir -p "${dir}" && printf '%s' '${b64(JSON.stringify(snippets, null, 2))}' | base64 -d > "${dir}/corpus.json" && echo "CORPUS_READY"`,
+      stepsBuilder: (_runId, _userTag, dir, marker) => {
+        const qDir = shellQuote(dir)
+        return [
+          {
+            reasoning: `Materializing the offline multi-hop search corpus (${snippets.length} candidate results) into \`${dir}/corpus.json\`.`,
+            assistantLead: `Loading search results bundle into \`${dir}/corpus.json\`.`,
+            toolName: 'bash',
+            args: {
+              description: `Stage offline search corpus for ${rec.officialId}`,
+              command: `set -euo pipefail && mkdir -p ${qDir} && printf '%s' '${b64(JSON.stringify(snippets, null, 2))}' | base64 -d > ${shellQuote(`${dir}/corpus.json`)} && echo "CORPUS_READY"`,
+            },
+            paceArgs: false,
           },
-          paceArgs: false,
-        },
-        {
-          reasoning: `Searching the corpus with keyword query "${queryRegex}" to surface supporting documents and discard noisy distractors.`,
-          assistantLead: `Querying offline search snippets in \`${dir}/corpus.json\`.`,
-          toolName: 'grep',
-          args: { pattern: queryRegex, path: `${dir}/corpus.json` },
-          paceArgs: true,
-        },
-        {
-          reasoning: `Synthesizing the retrieved evidence into a structured cited Markdown report containing the verified finding "${answer}".`,
-          assistantLead: `Writing cited research synthesis to \`${dir}/research_report.md\`.`,
-          toolName: 'write',
-          args: {
-            path: `${dir}/research_report.md`,
-            content: synthesisMd,
+          {
+            reasoning: `Searching the corpus with keyword query "${queryRegex}" to surface supporting documents and discard noisy distractors.`,
+            assistantLead: `Querying offline search snippets in \`${dir}/corpus.json\`.`,
+            toolName: 'grep',
+            args: { pattern: queryRegex, path: `${dir}/corpus.json` },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-        {
-          reasoning: `Verifying that \`${dir}/research_report.md\` contains the exact verified answer and valid document citations.`,
-          assistantLead: `Validating answer grounding and citations in \`${dir}/research_report.md\`.`,
-          toolName: 'bash',
-          args: {
-            description: `Verify research synthesis grounding for ${rec.officialId}`,
-            command: `set -euo pipefail && python3 - "${dir}/research_report.md" '${b64(answer)}' <<'PY'
+          {
+            reasoning: `Synthesizing the retrieved evidence into a structured cited Markdown report containing the verified finding "${answer}".`,
+            assistantLead: `Writing cited research synthesis to \`${dir}/research_report.md\`.`,
+            toolName: 'write',
+            args: {
+              path: `${dir}/research_report.md`,
+              content: synthesisMd,
+            },
+            paceArgs: true,
+          },
+          {
+            reasoning: `Verifying that \`${dir}/research_report.md\` contains the exact verified answer and valid document citations.`,
+            assistantLead: `Validating answer grounding and citations in \`${dir}/research_report.md\`.`,
+            toolName: 'bash',
+            args: {
+              description: `Verify research synthesis grounding for ${rec.officialId}`,
+              command: `set -euo pipefail && python3 - ${shellQuote(`${dir}/research_report.md`)} '${b64(answer)}' <<'MLLM_PY_EOF'
 import base64, sys
 txt = open(sys.argv[1]).read().lower()
 ans = base64.b64decode(sys.argv[2]).decode('utf8').strip().lower()
 assert ans in txt, f"Expected answer {ans!r} not found in synthesis"
 assert "[doc-" in txt, "Missing document citation"
 print("SEARCH_SYNTHESIS_OK")
-PY
-echo "${marker}"`,
+MLLM_PY_EOF
+echo ${shellQuote(marker)}`,
+            },
+            paceArgs: true,
           },
-          paceArgs: true,
-        },
-      ],
+        ]
+      },
       extraRequiredStrings: () => ['SEARCH_SYNTHESIS_OK'],
     }),
     makeStandardTurn({
@@ -703,7 +754,7 @@ echo "${marker}"`,
           toolName: 'bash',
           args: {
             description: `Audit citations for ${rec.officialId}`,
-            command: `set -euo pipefail && python3 - "${dir}" <<'PY'
+            command: `set -euo pipefail && python3 - ${shellQuote(dir)} <<'MLLM_PY_EOF'
 import json, os, re, sys
 d = sys.argv[1]
 ids = {x["id"] for x in json.load(open(os.path.join(d, "corpus.json")))}
@@ -711,8 +762,8 @@ txt = open(os.path.join(d, "research_report.md")).read()
 cites = set(re.findall(r"\\[(doc-\\d+)\\]", txt))
 assert cites and cites.issubset(ids), (cites, ids)
 print("CITATION_CHECK_OK", len(cites))
-PY
-echo "${marker}"`,
+MLLM_PY_EOF
+echo ${shellQuote(marker)}`,
           },
           paceArgs: true,
         },

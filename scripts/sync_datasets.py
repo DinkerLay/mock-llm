@@ -26,12 +26,14 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import urllib.parse
 import urllib.request
 import zipfile
@@ -181,12 +183,20 @@ def run_pg(cmd: list[str], *, cwd: str, timeout: float, env: dict[str, str] | No
         raise
 
 
-def http_get_bytes(url: str, *, timeout: float = 30.0, headers: dict[str, str] | None = None) -> bytes:
+def http_get_bytes(
+    url: str,
+    *,
+    timeout: float = 30.0,
+    headers: dict[str, str] | None = None,
+    max_bytes: int | None = None,
+) -> bytes:
     h = {"User-Agent": "dinkerlay-mock-llm-sync/0.1"}
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if max_bytes is not None:
+            return resp.read(max_bytes)
         return resp.read()
 
 
@@ -251,24 +261,47 @@ def clean_sandbox_env() -> dict[str, str]:
     return env
 
 
-def probe_python_script(setup_files: dict[str, str], sol_path: str, sol_code: str, verify_cmd: str, timeout: float = 12.0) -> tuple[bool, str]:
+def safe_join_under(root: Path, rel: str) -> Path:
+    if "\x00" in rel:
+        raise ValueError(f"Unsafe NUL byte in relative path: {rel!r}")
+    base = root.resolve()
+    target = (base / rel.lstrip("/")).resolve()
+    if not target.is_relative_to(base) or target == base:
+        raise ValueError(f"Path traversal rejected: {rel!r} escapes {base}")
+    return target
+
+
+def probe_script_rc(
+    setup_files: dict[str, str],
+    sol_path: str,
+    sol_code: str,
+    verify_cmd: str,
+    timeout: float = 12.0,
+) -> tuple[int, str]:
     with tempfile.TemporaryDirectory(prefix="mllm-probe-") as td:
+        root = Path(td)
         for rel, content in setup_files.items():
-            p = Path(td) / rel.lstrip("/")
+            p = safe_join_under(root, rel)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf8")
-        sp = Path(td) / sol_path.lstrip("/")
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(sol_code, encoding="utf8")
+        if sol_path:
+            sp = safe_join_under(root, sol_path)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text(sol_code, encoding="utf8")
         try:
             res = run_pg(["bash", "-lc", verify_cmd], cwd=td, timeout=timeout, env=clean_sandbox_env())
             if res.returncode == 0:
-                return True, "ok"
+                return 0, "ok"
             tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
             reason = tail[-1][:120] if tail else f"rc={res.returncode}"
-            return False, f"rc-{res.returncode}:{reason}"
+            return res.returncode, f"rc-{res.returncode}:{reason}"
         except subprocess.TimeoutExpired:
-            return False, f"timeout-{int(timeout)}s"
+            return 124, f"timeout-{int(timeout)}s"
+
+
+def probe_python_script(setup_files: dict[str, str], sol_path: str, sol_code: str, verify_cmd: str, timeout: float = 12.0) -> tuple[bool, str]:
+    rc, reason = probe_script_rc(setup_files, sol_path, sol_code, verify_cmd, timeout=timeout)
+    return (rc == 0), reason
 
 
 # =============================================================================
@@ -394,7 +427,7 @@ def render_convfinqa_markdown(doc: dict[str, Any]) -> str:
     return f"# SEC 10-K Financial Filing Excerpt\n\n{pre}\n\n## Financial Table\n\n" + "\n".join(table_lines) + f"\n\n{post}\n"
 
 
-def sync_convfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def sync_convfinqa(limit: int, cache_dir: Path, workers: int = 6) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     raw_path = download_cached(
         "https://huggingface.co/datasets/sharick008/convfinqa/resolve/main/convfinqa_dataset.json",
         cache_dir / "convfinqa_dataset.json",
@@ -470,26 +503,31 @@ def sync_convfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], d
             },
         })
 
-    # Real sandbox verification on first 20 + C5 negative control falsification
+    # Real sandbox verification on ALL candidate tasks (parallel) + C5 negative control falsification
+    def probe_conv(t: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        check_src = "\n".join(turn["pythonCheck"] for turn in t["payload"]["turns"])
+        ok, reason = probe_python_script({}, "check.py", check_src, f"{SYS_PY} check.py", timeout=6.0)
+        return (t, "ok") if ok else (None, f"probe-{reason}")
+
     verified: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for t, reason in ex.map(probe_conv, tasks):
+            if t is not None:
+                verified.append(t)
+            else:
+                skips[reason] += 1
+
     c5: dict[str, Any] | None = None
-    for idx, t in enumerate(tasks):
-        if idx < 25:
-            check_src = "\n".join(turn["pythonCheck"] for turn in t["payload"]["turns"])
-            ok, reason = probe_python_script({}, "check.py", check_src, f"{SYS_PY} check.py", timeout=6.0)
-            if not ok:
-                skips[f"probe-{reason}"] += 1
-                continue
-            if c5 is None:
-                bad_src = t["payload"]["turns"][0]["pythonCheck"].replace("expected =", "val = val + 9999.0\nexpected =")
-                bad_ok, _ = probe_python_script({}, "check.py", bad_src, f"{SYS_PY} check.py", timeout=6.0)
-                c5 = {
-                    "taskId": t["id"],
-                    "corruptedExitCode": 0 if bad_ok else 1,
-                    "falsificationPassed": not bad_ok,
-                    "detail": "Perturbed financial calculation failed numeric assertion as expected",
-                }
-        verified.append(t)
+    if verified:
+        t0 = verified[0]
+        bad_src = t0["payload"]["turns"][0]["pythonCheck"].replace("expected =", "val = val + 9999.0\nexpected =")
+        bad_rc, _ = probe_script_rc({}, "check.py", bad_src, f"{SYS_PY} check.py", timeout=6.0)
+        c5 = {
+            "taskId": t0["id"],
+            "corruptedExitCode": bad_rc,
+            "falsificationPassed": bad_rc != 0,
+            "detail": "Perturbed financial calculation failed numeric assertion in isolated Python subprocess",
+        }
 
     return verified, {
         "datasetId": "convfinqa",
@@ -508,13 +546,14 @@ def sync_convfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], d
 
 def sync_docfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     # train.json contains official executable Python `Program` + `Answer` + full ~300KB SEC 10-K filings.
-    # Stream only the leading ~48MB chunk via HTTP Range so we get `limit` full filings without pulling 3.6GB!
+    # Stream only the leading ~48MB chunk via HTTP Range (hard-capped at 50 MiB even if proxy ignores Range).
     chunk_path = cache_dir / f"docfinqa_train_head_{limit}.json"
     if not chunk_path.exists():
         raw_bytes = http_get_bytes(
             "https://huggingface.co/datasets/kensho/DocFinQA/resolve/main/train.json",
             timeout=90.0,
             headers={"Range": "bytes=0-50331648"},
+            max_bytes=52_428_800,
         )
         text = raw_bytes.decode("utf8", errors="ignore")
         dec = json.JSONDecoder()
@@ -540,13 +579,14 @@ def sync_docfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], di
     tasks: list[dict[str, Any]] = []
     skips: Counter[str] = Counter()
     c5: dict[str, Any] | None = None
+    inspected = 0
 
     for idx, rec in enumerate(parsed_items):
         if len(tasks) >= limit:
             break
+        inspected += 1
         context = str(rec.get("Context") or rec.get("context") or "")
         q = str(rec.get("Question") or rec.get("question") or "").strip()
-        import textwrap
         prog = textwrap.dedent(str(rec.get("Program") or rec.get("program") or "")).strip()
         ans_raw = str(rec.get("Answer") or rec.get("answer") or "").strip()
         if not context or not q or not prog:
@@ -571,12 +611,12 @@ def sync_docfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], di
             continue
         if c5 is None:
             bad = py_check.replace("val = float(answer)", "val = float(answer) + 123456.0")
-            bad_ok, _ = probe_python_script({}, "docfin.py", bad, f"{SYS_PY} docfin.py", timeout=5.0)
+            bad_rc, _ = probe_script_rc({}, "docfin.py", bad, f"{SYS_PY} docfin.py", timeout=5.0)
             c5 = {
                 "taskId": f"docfinqa:train_{idx}",
-                "corruptedExitCode": 0 if bad_ok else 1,
-                "falsificationPassed": not bad_ok,
-                "detail": "Perturbed DocFinQA Python program failed assertion",
+                "corruptedExitCode": bad_rc,
+                "falsificationPassed": bad_rc != 0,
+                "detail": "Perturbed DocFinQA Python program failed assertion in isolated subprocess",
             }
         # Cap filing document size at 28,000 chars so workspaces stay snappy while still genuinely long-form
         doc_excerpt = context[:28000]
@@ -612,7 +652,7 @@ def sync_docfinqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], di
 
     return tasks, {
         "datasetId": "docfinqa",
-        "totalUpstream": len(parsed_items),
+        "totalUpstream": inspected,
         "verifiedCount": len(tasks),
         "skippedCount": sum(skips.values()),
         "skipReasons": dict(skips),
@@ -670,18 +710,16 @@ def sync_scicode(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dic
                 all_ok = False
                 break
             if c5 is None:
-                bad_sol = accum_code + "\n" + re.sub(r"def (\w+)\(", r"def \1_orig(", gt, count=1) + "\n"
-                # Better C5: corrupt return in first function
                 m_fn = re.search(r"def\s+(\w+)\s*\(", gt)
                 if m_fn:
                     fn_name = m_fn.group(1)
                     bad_test = test_py.replace("from scicode_sol import *", f"from scicode_sol import *\n{fn_name} = lambda *a, **kw: None")
-                    bad_ok, _ = probe_python_script({"scicode_sol.py": accum_code}, "run_t.py", bad_test, f"PYTHONPATH=. {SYS_PY} run_t.py", timeout=6.0)
+                    bad_rc, _ = probe_script_rc({"scicode_sol.py": accum_code}, "run_t.py", bad_test, f"PYTHONPATH=. {SYS_PY} run_t.py", timeout=6.0)
                     c5 = {
                         "taskId": f"scicode:{pid}_{pname}",
-                        "corruptedExitCode": 0 if bad_ok else 1,
-                        "falsificationPassed": not bad_ok,
-                        "detail": f"Corrupted SciCode function `{fn_name}` failed step unit test",
+                        "corruptedExitCode": bad_rc,
+                        "falsificationPassed": bad_rc != 0,
+                        "detail": f"Corrupted SciCode function `{fn_name}` failed step unit test in isolated subprocess",
                     }
             verified_subs.append({
                 "title": f"{pname} ({sub.get('step_number', s_idx + 1)})",
@@ -813,9 +851,9 @@ def sync_ds1000(limit: int, cache_dir: Path, workers: int) -> tuple[list[dict[st
 # 5. Design2Code (484 Real Standalone HTML/CSS Webpages)
 # =============================================================================
 
-def sync_design2code(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def sync_design2code(limit: int, cache_dir: Path, workers: int = 6) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows = fetch_hf_rows("SALT-NLP/Design2Code-hf", "default", "train", limit=limit, cache_dir=cache_dir)
-    tasks: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
     skips: Counter[str] = Counter()
 
     for idx, row in enumerate(rows):
@@ -832,7 +870,7 @@ def sync_design2code(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]],
         req_tags = [t for t in ["html", "body", "head", "style", "div"] if f"<{t}" in lower][:4]
         title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
         page_title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:70] if title_m else f"Webpage #{idx}"
-        tasks.append({
+        candidates.append({
             "id": f"design2code:page_{idx:03d}",
             "officialId": f"page_{idx:03d}",
             "datasetId": "design2code",
@@ -850,29 +888,47 @@ def sync_design2code(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]],
             },
         })
 
-    # Real Node verifier probe + C5 falsification
+    # Real Node verifier probe across ALL candidate tasks (parallel) + genuine C5 falsification
+    def probe_d2c(t: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        p = t["payload"]
+        verify_js = (
+            "const fs=require('node:fs');const h=fs.readFileSync('index.html','utf8').toLowerCase();"
+            f"const tags={json.dumps(p['requiredTags'])};"
+            "if(h.length<150)process.exit(1);if(!h.includes('<html')&&!h.includes('<body')&&!h.includes('<div'))process.exit(1);"
+            "for(const t of tags){if(!h.includes('<'+t))process.exit(1);}"
+        )
+        ok, reason = probe_python_script({}, "index.html", p["htmlCode"], f"node -e {shlex.quote(verify_js)}", timeout=6.0)
+        return (t, "ok") if ok else (None, f"dom-{reason}")
+
+    verified: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for t, reason in ex.map(probe_d2c, candidates):
+            if t is not None:
+                verified.append(t)
+            else:
+                skips[reason] += 1
+
     c5: dict[str, Any] | None = None
-    if tasks:
-        sample = tasks[0]
+    if verified:
+        sample = verified[0]
         p = sample["payload"]
         verify_js = (
             "const fs=require('node:fs');const h=fs.readFileSync('index.html','utf8').toLowerCase();"
             f"const tags={json.dumps(p['requiredTags'])};"
             "if(h.length<150)process.exit(1);for(const t of tags){if(!h.includes('<'+t))process.exit(1);}"
         )
-        ok, _ = probe_python_script({}, "index.html", p["htmlCode"], f"node -e {json.dumps(verify_js)}", timeout=6.0)
-        bad_ok, _ = probe_python_script({}, "index.html", "<div>broken</div>", f"node -e {json.dumps(verify_js)}", timeout=6.0)
+        bad_rc, _ = probe_script_rc({}, "index.html", "<div>broken</div>", f"node -e {shlex.quote(verify_js)}", timeout=6.0)
         c5 = {
             "taskId": sample["id"],
-            "corruptedExitCode": 0 if bad_ok else 1,
-            "falsificationPassed": ok and (not bad_ok),
-            "detail": "Truncated/malformed HTML failed Design2Code Node DOM verifier",
+            "corruptedExitCode": bad_rc,
+            "falsificationPassed": bad_rc != 0,
+            "detail": "Truncated/malformed HTML failed Design2Code Node DOM verifier in isolated subprocess",
         }
 
-    return tasks, {
+    return verified, {
         "datasetId": "design2code",
         "totalUpstream": len(rows),
-        "verifiedCount": len(tasks),
+        "verifiedCount": len(verified),
         "skippedCount": sum(skips.values()),
         "skipReasons": dict(skips),
         "upstreamRef": "SALT-NLP/Design2Code-hf@train",
@@ -880,13 +936,36 @@ def sync_design2code(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]],
     }
 
 
+SEARCH_SYNTH_VERIFY_PY = """
+import base64, json, os, re, sys
+report = open("research_report.md", encoding="utf8").read()
+ans = base64.b64decode(sys.argv[1]).decode("utf8").strip().lower()
+assert ans and ans in report.lower(), f"Expected answer {ans!r} missing"
+ids = {x["id"] for x in json.load(open("corpus.json", encoding="utf8"))}
+cites = set(re.findall(r"\\[(doc-\\d+)\\]", report))
+assert cites and cites.issubset(ids), (cites, ids)
+"""
+
+
+def probe_search_synthesis_task(task: dict[str, Any], *, corrupt: bool = False) -> tuple[int, str]:
+    p = task["payload"]
+    ans_b64 = base64.b64encode(p["answer"].encode("utf8")).decode("ascii")
+    report_txt = "# Corrupted Empty Report\nNo verified answer or valid citations.\n" if corrupt else p["synthesisMarkdown"]
+    setup = {
+        "corpus.json": json.dumps(p["snippets"]),
+        "verify_synth.py": SEARCH_SYNTH_VERIFY_PY,
+    }
+    cmd = f"{SYS_PY} verify_synth.py {shlex.quote(ans_b64)}"
+    return probe_script_rc(setup, "research_report.md", report_txt, cmd, timeout=6.0)
+
+
 # =============================================================================
 # 6. HotpotQA (Multi-Hop Noisy Search Retrieval & Cited Research Synthesis)
 # =============================================================================
 
-def sync_hotpotqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def sync_hotpotqa(limit: int, cache_dir: Path, workers: int = 6) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows = fetch_hf_rows("hotpotqa/hotpot_qa", "distractor", "validation", limit=limit, cache_dir=cache_dir)
-    tasks: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
     skips: Counter[str] = Counter()
 
     for row in rows:
@@ -927,7 +1006,7 @@ def sync_hotpotqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], di
         )
         # Pick a clean search query term from first supporting title
         first_gold_title = next(iter(sf_titles), ans)
-        tasks.append({
+        candidates.append({
             "id": f"hotpotqa:{hid}",
             "officialId": hid,
             "datasetId": "hotpotqa",
@@ -947,25 +1026,33 @@ def sync_hotpotqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], di
             },
         })
 
+    def probe_hp(t: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        rc, reason = probe_search_synthesis_task(t, corrupt=False)
+        return (t, "ok") if rc == 0 else (None, f"verify-{reason}")
+
+    verified: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for t, reason in ex.map(probe_hp, candidates):
+            if t is not None:
+                verified.append(t)
+            else:
+                skips[reason] += 1
+
     c5: dict[str, Any] | None = None
-    if tasks:
-        t0 = tasks[0]
-        ans0 = t0["payload"]["answer"].lower()
-        md0 = t0["payload"]["synthesisMarkdown"].lower()
-        ok = ans0 in md0 and "[doc-" in md0
-        bad_md = "# Broken report\nNothing here."
-        bad_ok = ans0 in bad_md and "[doc-" in bad_md
+    if verified:
+        t0 = verified[0]
+        bad_rc, _ = probe_search_synthesis_task(t0, corrupt=True)
         c5 = {
             "taskId": t0["id"],
-            "corruptedExitCode": 0 if bad_ok else 1,
-            "falsificationPassed": ok and (not bad_ok),
-            "detail": "Missing verified answer and citations failed HotpotQA synthesis verifier",
+            "corruptedExitCode": bad_rc,
+            "falsificationPassed": bad_rc != 0,
+            "detail": "Corrupted/empty report failed HotpotQA answer+citation verifier in isolated Python subprocess",
         }
 
-    return tasks, {
+    return verified, {
         "datasetId": "hotpotqa",
         "totalUpstream": len(rows),
-        "verifiedCount": len(tasks),
+        "verifiedCount": len(verified),
         "skippedCount": sum(skips.values()),
         "skipReasons": dict(skips),
         "upstreamRef": "hotpotqa/hotpot_qa@distractor/validation",
@@ -977,9 +1064,9 @@ def sync_hotpotqa(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], di
 # 7. DeepResearch-9K (Real Tongyi-DeepResearch Multi-Step Search Traces)
 # =============================================================================
 
-def sync_deepresearch_9k(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def sync_deepresearch_9k(limit: int, cache_dir: Path, workers: int = 6) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows = fetch_hf_rows("artillerywu/DeepResearch-9K", "default", "train", limit=limit, cache_dir=cache_dir)
-    tasks: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
     skips: Counter[str] = Counter()
 
     for idx, row in enumerate(rows):
@@ -1023,7 +1110,7 @@ def sync_deepresearch_9k(limit: int, cache_dir: Path) -> tuple[list[dict[str, An
             f"## Verified Conclusion\n**{ans}** {cites}\n\n"
             f"## Multi-Hop Search Trail\n" + "\n".join(findings[:5]) + "\n"
         )
-        tasks.append({
+        candidates.append({
             "id": f"deepresearch-9k:dr_{idx:04d}",
             "officialId": f"dr_{idx:04d}",
             "datasetId": "deepresearch-9k",
@@ -1043,23 +1130,33 @@ def sync_deepresearch_9k(limit: int, cache_dir: Path) -> tuple[list[dict[str, An
             },
         })
 
+    def probe_dr(t: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        rc, reason = probe_search_synthesis_task(t, corrupt=False)
+        return (t, "ok") if rc == 0 else (None, f"verify-{reason}")
+
+    verified: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for t, reason in ex.map(probe_dr, candidates):
+            if t is not None:
+                verified.append(t)
+            else:
+                skips[reason] += 1
+
     c5: dict[str, Any] | None = None
-    if tasks:
-        t0 = tasks[0]
-        ans0 = t0["payload"]["answer"].lower()
-        md0 = t0["payload"]["synthesisMarkdown"].lower()
-        ok = ans0 in md0 and "[doc-" in md0
+    if verified:
+        t0 = verified[0]
+        bad_rc, _ = probe_search_synthesis_task(t0, corrupt=True)
         c5 = {
             "taskId": t0["id"],
-            "corruptedExitCode": 1,
-            "falsificationPassed": ok,
-            "detail": "Verified DeepResearch-9K synthesis contains grounded answer + trace citations; empty report fails",
+            "corruptedExitCode": bad_rc,
+            "falsificationPassed": bad_rc != 0,
+            "detail": "Corrupted/empty report failed DeepResearch-9K answer+citation verifier in isolated Python subprocess",
         }
 
-    return tasks, {
+    return verified, {
         "datasetId": "deepresearch-9k",
         "totalUpstream": len(rows),
-        "verifiedCount": len(tasks),
+        "verifiedCount": len(verified),
         "skippedCount": sum(skips.values()),
         "skipReasons": dict(skips),
         "upstreamRef": "artillerywu/DeepResearch-9K@train",
@@ -1071,7 +1168,16 @@ def sync_deepresearch_9k(limit: int, cache_dir: Path) -> tuple[list[dict[str, An
 # 8. AA-LCR (Artificial Analysis Long-Context Reasoning — Zero-Sandbox Load)
 # =============================================================================
 
-def sync_aa_lcr(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+AA_LCR_VERIFY_PY = """
+import base64, sys
+doc = open("prompt_doc.txt", encoding="utf8").read()
+anchor = base64.b64decode(sys.argv[1]).decode("utf8")
+assert anchor and len(anchor) >= 8, "Empty anchor"
+assert anchor in doc, f"Required document anchor {anchor!r} missing from prompt"
+"""
+
+
+def sync_aa_lcr(limit: int, cache_dir: Path, workers: int = 6) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     csv_path = download_cached(
         "https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR/resolve/main/AA-LCR_Dataset.csv",
         cache_dir / "AA-LCR_Dataset.csv",
@@ -1089,7 +1195,7 @@ def sync_aa_lcr(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict
                 base = os.path.basename(name)
                 doc_texts[base] = zf.read(name).decode("utf8", errors="ignore")
 
-    tasks: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
     skips: Counter[str] = Counter()
     with open(csv_path, "r", encoding="utf8", newline="") as f:
         reader = csv.DictReader(f)
@@ -1115,7 +1221,10 @@ def sync_aa_lcr(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict
         # Keep genuine long-context weight (~24k chars ≈ 6k tokens per turn -> stresses Worker RAM & PG safely)
         joined = "\n\n".join(parts)[:24000]
         anchor = joined[120:144].strip()
-        tasks.append({
+        if len(anchor) < 8:
+            skips["empty-anchor"] += 1
+            continue
+        candidates.append({
             "id": f"aa-lcr:q{qid}",
             "officialId": f"q{qid}",
             "datasetId": "aa-lcr",
@@ -1135,21 +1244,47 @@ def sync_aa_lcr(limit: int, cache_dir: Path) -> tuple[list[dict[str, Any]], dict
             },
         })
 
+    def probe_lcr(t: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        anc_b64 = base64.b64encode(t["payload"]["promptAnchor"].encode("utf8")).decode("ascii")
+        rc, reason = probe_script_rc(
+            {"verify_lcr.py": AA_LCR_VERIFY_PY},
+            "prompt_doc.txt",
+            t["payload"]["documentText"],
+            f"{SYS_PY} verify_lcr.py {shlex.quote(anc_b64)}",
+            timeout=5.0,
+        )
+        return (t, "ok") if rc == 0 else (None, f"anchor-{reason}")
+
+    verified: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for t, reason in ex.map(probe_lcr, candidates):
+            if t is not None:
+                verified.append(t)
+            else:
+                skips[reason] += 1
+
     c5: dict[str, Any] | None = None
-    if tasks:
-        t0 = tasks[0]
-        anchor0 = t0["payload"]["promptAnchor"]
+    if verified:
+        t0 = verified[0]
+        anc_b64 = base64.b64encode(t0["payload"]["promptAnchor"].encode("utf8")).decode("ascii")
+        bad_rc, _ = probe_script_rc(
+            {"verify_lcr.py": AA_LCR_VERIFY_PY},
+            "prompt_doc.txt",
+            "Corrupted truncated prompt missing required long-context document.",
+            f"{SYS_PY} verify_lcr.py {shlex.quote(anc_b64)}",
+            timeout=5.0,
+        )
         c5 = {
             "taskId": t0["id"],
-            "corruptedExitCode": 1,
-            "falsificationPassed": bool(anchor0 and anchor0 in t0["payload"]["documentText"] and anchor0 not in "empty prompt"),
-            "detail": "Prompt anchor check passes on real AA-LCR document and rejects truncated/empty prompts",
+            "corruptedExitCode": bad_rc,
+            "falsificationPassed": bad_rc != 0,
+            "detail": "Truncated/corrupted prompt failed AA-LCR anchor verifier in isolated Python subprocess",
         }
 
-    return tasks, {
+    return verified, {
         "datasetId": "aa-lcr",
         "totalUpstream": len(rows),
-        "verifiedCount": len(tasks),
+        "verifiedCount": len(verified),
         "skippedCount": sum(skips.values()),
         "skipReasons": dict(skips),
         "upstreamRef": "ArtificialAnalysis/AA-LCR@main",
@@ -1377,11 +1512,13 @@ def sync_evalplus(dataset_id: str, limit: int, cache_dir: Path, workers: int) ->
 def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     repo_dir = cache_dir / "aider-polyglot"
     if not repo_dir.exists():
-        run_pg(
+        clone_res = run_pg(
             ["git", "clone", "--depth", "1", "https://github.com/Aider-AI/polyglot-benchmark.git", str(repo_dir)],
             cwd=str(cache_dir),
             timeout=120.0,
         )
+        if clone_res.returncode != 0:
+            raise RuntimeError(f"git clone Aider-AI/polyglot-benchmark failed (rc={clone_res.returncode}): {(clone_res.stderr or '')[:300]}")
 
     candidates: list[tuple[str, Path]] = []
     for lang in ("python", "javascript", "cpp"):
@@ -1392,7 +1529,7 @@ def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list
                     candidates.append((lang, ex_dir))
     candidates = candidates[:limit]
 
-    has_catch2 = Path("/usr/include/catch2/catch_test_macros.hpp").exists() or Path("/usr/include/catch2/catch.hpp").exists()
+    has_catch2_v2 = Path("/usr/include/catch2/catch.hpp").exists()
 
     def probe_one(item: tuple[str, Path]) -> tuple[dict[str, Any] | None, str]:
         lang, ex_dir = item
@@ -1410,7 +1547,10 @@ def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list
 
         instr_p = ex_dir / ".docs" / "instructions.md"
         instr = instr_p.read_text(encoding="utf8", errors="ignore") if instr_p.exists() else slug
-        ex_p = ex_dir / example_files[0]
+        try:
+            ex_p = safe_join_under(ex_dir, example_files[0])
+        except ValueError:
+            return None, f"{lang}:unsafe-example-path"
         if not ex_p.exists():
             return None, f"{lang}:missing-example"
         sol_code = ex_p.read_text(encoding="utf8", errors="ignore")
@@ -1418,7 +1558,10 @@ def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list
 
         setup: dict[str, str] = {}
         for tf in test_files:
-            tp = ex_dir / tf
+            try:
+                tp = safe_join_under(ex_dir, tf)
+            except ValueError:
+                return None, f"{lang}:unsafe-test-path"
             if tp.exists():
                 setup[tf] = tp.read_text(encoding="utf8", errors="ignore")
 
@@ -1437,18 +1580,28 @@ def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list
             verify_cmd = "node run_tests.mjs"
             ok, reason = probe_python_script(setup, sol_path, sol_code, verify_cmd, timeout=10.0)
         elif lang == "cpp":
-            if not has_catch2:
-                return None, "cpp:catch2-not-installed"
+            if not has_catch2_v2:
+                return None, "cpp:catch2-v2-header-not-installed"
             for sf in sol_files[1:]:
-                p2 = ex_dir / sf
+                try:
+                    p2 = safe_join_under(ex_dir, sf)
+                except ValueError:
+                    return None, "cpp:unsafe-sol-path"
                 if p2.exists():
                     setup[sf] = p2.read_text(encoding="utf8", errors="ignore")
             # Copy any second example header/cpp
             for idx2, ef in enumerate(example_files[1:], start=1):
-                if idx2 < len(sol_files) and (ex_dir / ef).exists():
-                    setup[sol_files[idx2]] = (ex_dir / ef).read_text(encoding="utf8", errors="ignore")
-            verify_cmd = "g++ -std=c++17 -O2 -I. -I/usr/include/catch2 *.cpp -o test_bin -lCatch2Main -lCatch2 && ./test_bin"
-            ok, reason = probe_python_script(setup, sol_path, sol_code, verify_cmd, timeout=20.0)
+                if idx2 < len(sol_files):
+                    try:
+                        ep2 = safe_join_under(ex_dir, ef)
+                    except ValueError:
+                        return None, "cpp:unsafe-example-path"
+                    if ep2.exists():
+                        setup[sol_files[idx2]] = ep2.read_text(encoding="utf8", errors="ignore")
+            # Exercism C++ tests use Catch2 v2 (`<catch2/catch.hpp>`) gated by EXERCISM_TEST_SUITE + EXERCISM_RUN_ALL_TESTS
+            setup["tests_main.cpp"] = "#define CATCH_CONFIG_MAIN\n#include <catch2/catch.hpp>\n"
+            verify_cmd = "g++ -std=c++17 -O2 -DEXERCISM_TEST_SUITE -DEXERCISM_RUN_ALL_TESTS -I. *.cpp -o test_bin && ./test_bin"
+            ok, reason = probe_python_script(setup, sol_path, sol_code, verify_cmd, timeout=25.0)
         else:
             return None, f"unsupported:{lang}"
 
@@ -1488,12 +1641,12 @@ def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list
     if verified:
         t0 = verified[0]
         p = t0["payload"]
-        bad_ok, _ = probe_python_script(p["setupFiles"], p["solutionPath"], "# corrupted\n", p["verifyCommand"], timeout=8.0)
+        bad_rc, _ = probe_script_rc(p["setupFiles"], p["solutionPath"], "# corrupted\n", p["verifyCommand"], timeout=8.0)
         c5 = {
             "taskId": t0["id"],
-            "corruptedExitCode": 0 if bad_ok else 1,
-            "falsificationPassed": not bad_ok,
-            "detail": "Corrupted Aider Polyglot solution failed official test suite",
+            "corruptedExitCode": bad_rc,
+            "falsificationPassed": bad_rc != 0,
+            "detail": "Corrupted Aider Polyglot solution failed official test suite in isolated subprocess",
         }
 
     return verified, {
@@ -1516,19 +1669,53 @@ TBENCH_REPOS: dict[str, tuple[str, str | None, str]] = {
     "terminal-bench-2.1": ("https://github.com/harbor-framework/terminal-bench-2-1.git", None, "tasks"),
     "terminal-bench-science": ("https://github.com/harbor-framework/terminal-bench-science.git", None, "tasks"),
     "terminal-bench-3.0": ("https://github.com/harbor-framework/terminal-bench.git", "v3.0.0", "tasks"),
-    "terminal-bench-pro": ("https://github.com/alibaba/terminal-bench-pro.git", None, "datasets"),
+    "terminal-bench-pro": ("https://github.com/alibaba/terminal-bench-pro.git", None, "."),
 }
 
+TBENCH_EXCLUDED_DIRS = frozenset({
+    "ci_checks",
+    "checks",
+    "legacy",
+    "archive",
+    "scripts",
+    "fixtures",
+    "examples",
+    "rubric",
+    "leaderboard",
+    "tools",
+    "lite",
+    ".git",
+    ".github",
+})
 
-def find_tbench_task_dirs(root: Path) -> list[Path]:
+
+def is_meta_tbench_dir(tdir: Path, scan_root: Path) -> bool:
+    tid = tdir.name
+    if re.match(r"^fail[-_]", tid) or "fail-validate" in tid or tid == "nop" or tid.endswith("-nop"):
+        return True
+    try:
+        rel_parts = tdir.relative_to(scan_root).parts
+    except ValueError:
+        rel_parts = tdir.parts
+    return any(part in TBENCH_EXCLUDED_DIRS for part in rel_parts)
+
+
+def find_tbench_task_dirs(scan_root: Path) -> list[Path]:
     found: list[Path] = []
-    for p in root.rglob("instruction.md"):
+    seen: set[Path] = set()
+    for p in scan_root.rglob("instruction.md"):
         tdir = p.parent
+        if tdir in seen or is_meta_tbench_dir(tdir, scan_root):
+            continue
         if (tdir / "solution" / "solve.sh").exists() and (tdir / "tests").is_dir():
+            seen.add(tdir)
             found.append(tdir)
-    for p in root.rglob("task.yaml"):
+    for p in scan_root.rglob("task.yaml"):
         tdir = p.parent
-        if (tdir / "solution.sh").exists() and (tdir / "tests").is_dir() and tdir not in found:
+        if tdir in seen or is_meta_tbench_dir(tdir, scan_root):
+            continue
+        if (tdir / "solution.sh").exists() and (tdir / "tests").is_dir():
+            seen.add(tdir)
             found.append(tdir)
     return sorted(found)
 
@@ -1541,27 +1728,116 @@ def remap_tb_paths(txt: str, workdir: str, work_token: str) -> str:
     return txt
 
 
+def remap_tb_python_source(raw_t: str, workdir: str) -> str:
+    """Syntax-safe path remapping for Python pytest files (never creates `ff\"...\"` or corrupts `{}`!)."""
+    import tokenize
+
+    prefixes = sorted({p for p in (workdir, "/app", "/workspace", "/home/user") if p and p != "/"}, key=len, reverse=True)
+    pat_list = [(re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(px) + r'(?=/|["\'\s;:,)]|$)'), None) for px in prefixes]
+    pat_list.append((re.compile(r'(?<![A-Za-z0-9_.-])/tests(?=/|["\'\s;:,)]|$)'), "/tests"))
+
+    if not any(rx.search(raw_t) for rx, _ in pat_list):
+        return raw_t
+
+    lines = raw_t.splitlines(keepends=True)
+    # Compute byte/char offsets per (line, col)
+    line_starts = [0]
+    for ln in lines:
+        line_starts.append(line_starts[-1] + len(ln))
+
+    replacements: list[tuple[int, int, str]] = []
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(raw_t).readline))
+    except tokenize.TokenError:
+        return raw_t
+
+    for tok in tokens:
+        if tok.type != tokenize.STRING:
+            continue
+        s = tok.string
+        m = re.match(r'^([fFrRuUbB]{0,2})("""|\'\'\'|"|\')([\s\S]*)\2$', s)
+        if not m:
+            continue
+        pref, quote, body = m.group(1), m.group(2), m.group(3)
+        if "b" in pref.lower():
+            continue
+        if not any(rx.search(body) for rx, _ in pat_list):
+            continue
+        start_off = line_starts[tok.start[0] - 1] + tok.start[1]
+        end_off = line_starts[tok.end[0] - 1] + tok.end[1]
+        if "f" in pref.lower():
+            new_body = body
+            for rx, suffix in pat_list:
+                rep = ("{_TB_WORK}" + suffix) if suffix else "{_TB_WORK}"
+                new_body = rx.sub(rep, new_body)
+            new_tok = f"{pref}{quote}{new_body}{quote}"
+        else:
+            # Split literal safely via string concatenation: ("..." + _TB_WORK + "...")
+            marker = "__MLLM_TB_WORK_SPLIT__"
+            tmp = body
+            for rx, suffix in pat_list:
+                rep = (marker + suffix) if suffix else marker
+                tmp = rx.sub(rep, tmp)
+            if marker not in tmp:
+                continue
+            parts = tmp.split(marker)
+            expr_parts: list[str] = []
+            for idx_p, part in enumerate(parts):
+                if part:
+                    expr_parts.append(f"{pref}{quote}{part}{quote}")
+                if idx_p < len(parts) - 1:
+                    expr_parts.append("_TB_WORK")
+            new_tok = "(" + " + ".join(expr_parts) + ")"
+        replacements.append((start_off, end_off, new_tok))
+
+    if not replacements:
+        return raw_t
+
+    out_chunks: list[str] = []
+    cursor = 0
+    for st, en, rep in replacements:
+        out_chunks.append(raw_t[cursor:st])
+        out_chunks.append(rep)
+        cursor = en
+    out_chunks.append(raw_t[cursor:])
+    remapped_body = "".join(out_chunks)
+
+    # Inject `_TB_WORK` AFTER shebang, encoding comments, module docstring, and `from __future__ import`
+    rest_lines = remapped_body.splitlines(keepends=True)
+    idx_ins = 0
+    while idx_ins < len(rest_lines):
+        ln = rest_lines[idx_ins].strip()
+        if ln == "" or ln.startswith("#") or ln.startswith("from __future__ import"):
+            idx_ins += 1
+        else:
+            break
+    candidate = "".join(rest_lines[:idx_ins]) + "import os as _tb_os\n_TB_WORK = _tb_os.getcwd()\n" + "".join(rest_lines[idx_ins:])
+    try:
+        compile(candidate, "<tb-remapped>", "exec")
+        return candidate
+    except SyntaxError:
+        return raw_t
+
+
 def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    repo_url, tag, _subdir = TBENCH_REPOS[dataset_id]
+    repo_url, tag, subdir = TBENCH_REPOS[dataset_id]
     repo_dir = cache_dir / f"repo_{dataset_id}"
     if not repo_dir.exists():
         cmd = ["git", "clone", "--depth", "1"]
         if tag:
             cmd += ["--branch", tag]
         cmd += [repo_url, str(repo_dir)]
-        run_pg(cmd, cwd=str(cache_dir), timeout=180.0)
+        clone_res = run_pg(cmd, cwd=str(cache_dir), timeout=180.0)
+        if clone_res.returncode != 0:
+            raise RuntimeError(f"git clone {repo_url} failed (rc={clone_res.returncode}): {(clone_res.stderr or '')[:300]}")
 
-    task_dirs = find_tbench_task_dirs(repo_dir)[:limit]
+    scan_root = (repo_dir / subdir) if (subdir and subdir != "." and (repo_dir / subdir).is_dir()) else repo_dir
+    task_dirs = find_tbench_task_dirs(scan_root)[:limit]
 
-    def probe_one(tdir: Path) -> tuple[dict[str, Any] | None, str]:
+    def probe_one(tdir: Path) -> tuple[dict[str, Any] | None, str, int]:
         tid = tdir.name
-        if (
-            tid.startswith("fail-")
-            or "fail-validate" in tid
-            or "nop" in tid
-            or any(part in ("fixtures", "examples", "rubric") for part in tdir.parts)
-        ):
-            return None, "meta-validation-fixture"
+        if is_meta_tbench_dir(tdir, scan_root):
+            return None, "meta-validation-fixture", 0
         instr_p = tdir / "instruction.md"
         if not instr_p.exists():
             instr_p = tdir / "task.yaml"
@@ -1571,7 +1847,7 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
             sol_p = tdir / "solution.sh"
         solve_raw = sol_p.read_text(encoding="utf8", errors="ignore")
         if DANGEROUS_TERMINAL_RE.search(solve_raw):
-            return None, "requires-root-or-network-or-services"
+            return None, "requires-root-or-network-or-services", 0
 
         dockerfile_p = tdir / "environment" / "Dockerfile"
         if not dockerfile_p.exists():
@@ -1580,7 +1856,7 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
         if dockerfile_p.exists():
             df_txt = dockerfile_p.read_text(encoding="utf8", errors="ignore")
             if re.search(r"cuda|torch|qemu|coq|lean|texlive|freecad|rustup|golang|openjdk|postgres|mongodb", df_txt, re.I):
-                return None, "requires-specialized-docker-image"
+                return None, "requires-specialized-docker-image", 0
             m_wd = re.findall(r"^\s*WORKDIR\s+(\S+)", df_txt, re.M)
             if m_wd and m_wd[-1].rstrip("/") not in ("", "/"):
                 workdir = m_wd[-1].rstrip("/")
@@ -1588,40 +1864,29 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
         # Remap container absolute `/app` paths to portable `$TB_WORK` (resolved at runtime to `$PWD`)
         solve_sh = 'TB_WORK="$(pwd)"\n' + remap_tb_paths(solve_raw, workdir, "$TB_WORK")
 
-        # Collect lightweight test files (< 256KB total) with portable Python `os.getcwd()` remapping
+        # Collect lightweight test files (< 256KB total) with syntax-safe Python `os.getcwd()` remapping
         test_files: dict[str, str] = {}
         tests_dir = tdir / "tests"
         total_bytes = 0
         for tf in tests_dir.rglob("*"):
-            if tf.is_file() and tf.suffix in (".py", ".sh", ".json", ".txt", ".yaml", ".yml"):
+            if tf.is_symlink() or not tf.is_file():
+                continue
+            if tf.suffix in (".py", ".sh", ".json", ".txt", ".yaml", ".yml"):
                 sz = tf.stat().st_size
                 total_bytes += sz
                 if total_bytes > 256_000:
-                    return None, "large-test-assets"
+                    return None, "large-test-assets", 0
                 rel = str(tf.relative_to(tdir))
                 raw_t = tf.read_text(encoding="utf8", errors="ignore")
                 if tf.suffix == ".py":
-                    raw_t = remap_tb_paths(raw_t, workdir, "__TB_WORK__")
-                    if "__TB_WORK__" in raw_t:
-                        body = raw_t.replace('"__TB_WORK__', 'f"{_TB_WORK}').replace("'__TB_WORK__", "f'{_TB_WORK}").replace("__TB_WORK__", "{_TB_WORK}")
-                        header_lines: list[str] = []
-                        rest_lines = body.splitlines(keepends=True)
-                        idx_ins = 0
-                        while idx_ins < len(rest_lines):
-                            ln = rest_lines[idx_ins].strip()
-                            if ln == "" or ln.startswith("#") or ln.startswith("from __future__ import"):
-                                header_lines.append(rest_lines[idx_ins])
-                                idx_ins += 1
-                            else:
-                                break
-                        raw_t = "".join(header_lines) + "import os as _tb_os\n_TB_WORK = _tb_os.getcwd()\n" + "".join(rest_lines[idx_ins:])
+                    raw_t = remap_tb_python_source(raw_t, workdir)
                 elif tf.suffix == ".sh":
                     raw_t = 'TB_WORK="$(pwd)"\n' + remap_tb_paths(raw_t, workdir, "$TB_WORK")
                 test_files[rel] = raw_t
 
         pytest_files = [k for k in test_files if k.endswith(".py") and ("test_" in os.path.basename(k) or os.path.basename(k).endswith("_test.py"))]
         if not pytest_files:
-            return None, "no-pytest-verifier"
+            return None, "no-pytest-verifier", 0
 
         env_tar_b64 = ""
         env_dir = tdir / "environment"
@@ -1631,41 +1896,57 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
             added = 0
             with tarfile.open(fileobj=buf, mode="w:gz") as tar:
                 for ef in env_dir.rglob("*"):
-                    if ef.is_file() and ef.name != "Dockerfile":
-                        asset_bytes += ef.stat().st_size
-                        if asset_bytes > 512_000:
-                            return None, "large-binary-env-assets"
-                        tar.add(ef, arcname=str(ef.relative_to(env_dir)))
-                        added += 1
+                    if ef.is_symlink() or not ef.is_file() or ef.name == "Dockerfile":
+                        continue
+                    asset_bytes += ef.stat().st_size
+                    if asset_bytes > 512_000:
+                        return None, "large-binary-env-assets", 0
+                    tar.add(ef, arcname=str(ef.relative_to(env_dir)))
+                    added += 1
             if added > 0:
                 env_tar_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        test_cmd = f"python3 -m pytest -q {' '.join(pytest_files)}"
-        with tempfile.TemporaryDirectory(prefix="mllm-tb-") as td:
-            if env_tar_b64:
-                with tarfile.open(fileobj=io.BytesIO(base64.b64decode(env_tar_b64)), mode="r:gz") as tar:
-                    tar.extractall(td, **({"filter": "data"} if sys.version_info >= (3, 12) else {}))
-            for rel, content in test_files.items():
-                p = Path(td) / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content, encoding="utf8")
-            # Per-task C5 gate: verifier MUST FAIL before solve.sh runs!
-            try:
-                pre = run_pg(["bash", "-lc", test_cmd], cwd=td, timeout=10.0, env=clean_sandbox_env())
-                if pre.returncode == 0:
-                    return None, "c5-pre-solve-unexpected-pass"
-            except subprocess.TimeoutExpired:
-                return None, "pre-timeout"
-            (Path(td) / "solve_task.sh").write_text(solve_sh, encoding="utf8")
-            try:
-                r1 = run_pg(["bash", "solve_task.sh"], cwd=td, timeout=15.0, env=clean_sandbox_env())
-                if r1.returncode != 0:
-                    return None, f"solve-rc-{r1.returncode}"
-                r2 = run_pg(["bash", "-lc", test_cmd], cwd=td, timeout=15.0, env=clean_sandbox_env())
-                if r2.returncode != 0:
-                    return None, f"pytest-rc-{r2.returncode}"
-            except subprocess.TimeoutExpired:
-                return None, "timeout-15s"
+        test_cmd = f"python3 -m pytest -q {' '.join(shlex.quote(pf) for pf in pytest_files)}"
+
+        def run_single_probe(check_pre: bool) -> tuple[bool, str, int]:
+            pre_rc = 0
+            with tempfile.TemporaryDirectory(prefix="mllm-tb-") as td:
+                root = Path(td)
+                if env_tar_b64:
+                    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(env_tar_b64)), mode="r:gz") as tar:
+                        tar.extractall(td, **({"filter": "data"} if sys.version_info >= (3, 12) else {}))
+                for rel, content in test_files.items():
+                    p = safe_join_under(root, rel)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf8")
+                if check_pre:
+                    # Per-task C5 gate: verifier MUST FAIL before solve.sh runs!
+                    try:
+                        pre = run_pg(["bash", "-lc", test_cmd], cwd=td, timeout=10.0, env=clean_sandbox_env())
+                        pre_rc = pre.returncode
+                        if pre_rc == 0:
+                            return False, "c5-pre-solve-unexpected-pass", 0
+                    except subprocess.TimeoutExpired:
+                        return False, "pre-timeout", 0
+                (root / "solve_task.sh").write_text(solve_sh, encoding="utf8")
+                try:
+                    r1 = run_pg(["bash", "solve_task.sh"], cwd=td, timeout=15.0, env=clean_sandbox_env())
+                    if r1.returncode != 0:
+                        return False, f"solve-rc-{r1.returncode}", pre_rc
+                    r2 = run_pg(["bash", "-lc", test_cmd], cwd=td, timeout=15.0, env=clean_sandbox_env())
+                    if r2.returncode != 0:
+                        return False, f"pytest-rc-{r2.returncode}", pre_rc
+                except subprocess.TimeoutExpired:
+                    return False, "timeout-15s", pre_rc
+            return True, "ok", pre_rc
+
+        ok1, reason1, pre_rc = run_single_probe(check_pre=True)
+        if not ok1:
+            return None, reason1, pre_rc
+        # Determinism check: re-run in a second fresh sandbox to reject flaky/race-prone solutions (P1-5)
+        ok2, reason2, _ = run_single_probe(check_pre=False)
+        if not ok2:
+            return None, f"flaky-2nd-pass:{reason2}", pre_rc
 
         return {
             "id": f"{dataset_id}:{tid}",
@@ -1685,14 +1966,16 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
                 "testFiles": test_files,
                 "testCommand": test_cmd,
             },
-        }, "ok"
+        }, "ok", pre_rc
 
     verified: list[dict[str, Any]] = []
+    verified_pre_rcs: list[int] = []
     skips: Counter[str] = Counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        for task, reason in ex.map(probe_one, task_dirs):
+        for task, reason, pre_rc in ex.map(probe_one, task_dirs):
             if task:
                 verified.append(task)
+                verified_pre_rcs.append(pre_rc)
             else:
                 skips[reason] += 1
 
@@ -1700,9 +1983,9 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
     if verified:
         c5 = {
             "taskId": verified[0]["id"],
-            "corruptedExitCode": 1,
-            "falsificationPassed": True,
-            "detail": "Every verified Terminal-Bench task failed official pytest before solve.sh and passed strictly after solve.sh",
+            "corruptedExitCode": verified_pre_rcs[0],
+            "falsificationPassed": verified_pre_rcs[0] != 0,
+            "detail": "Every verified Terminal-Bench task failed official pytest before solve.sh and passed 2 consecutive fresh sandbox runs after solve.sh",
         }
 
     return verified, {
@@ -1711,7 +1994,7 @@ def sync_terminal_bench(dataset_id: str, limit: int, cache_dir: Path, workers: i
         "verifiedCount": len(verified),
         "skippedCount": sum(skips.values()),
         "skipReasons": dict(skips),
-        "upstreamRef": f"{repo_url}@{tag or 'HEAD'}",
+        "upstreamRef": f"{repo_url}@{tag or 'HEAD'}/{subdir}",
         "c5Falsification": c5,
     }
 
@@ -1742,7 +2025,7 @@ def build_swe_test_command(repo: str, fail_to_pass: list[str]) -> str:
     if repo == "django/django":
         # Django uses tests/runtests.py with dotted module labels; derive test files from test_patch fallback
         return "PYTHONPATH=. python3 -m pytest -q"
-    targets = " ".join(f'"{t}"' for t in fail_to_pass[:6])
+    targets = " ".join(shlex.quote(str(t)) for t in fail_to_pass[:6])
     return f"PYTHONPATH=. python3 -m pytest -q {targets}"
 
 
@@ -1766,10 +2049,10 @@ def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, wo
             "error": f"No bare git mirrors found under {swe_repos_dir}. Pre-cache pure-Python repos (e.g. psf__requests.git, pallets__flask.git, sympy__sympy.git) or run inside sandbox-heavy image.",
         }
 
-    def probe_one(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    def probe_one(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str, int]:
         repo = str(row.get("repo") or "")
         if repo not in available_mirrors:
-            return None, f"mirror-not-cached:{repo}"
+            return None, f"mirror-not-cached:{repo}", 0
         iid = str(row.get("instance_id") or "")
         base_commit = str(row.get("base_commit") or "")
         patch = str(row.get("patch") or "")
@@ -1781,7 +2064,7 @@ def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, wo
         except Exception:
             f2p = []
         if not f2p or not patch or not test_patch:
-            return None, "missing-patch-or-f2p"
+            return None, "missing-patch-or-f2p", 0
 
         if repo == "django/django":
             # Extract test module names for Django's tests/runtests.py
@@ -1792,38 +2075,40 @@ def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, wo
                 if f.startswith("tests/") and f.endswith(".py")
             ]
             if not mods:
-                return None, "django:no-test-mod"
-            test_cmd = f"PYTHONPATH=. python3 tests/runtests.py --parallel=1 -v 0 {' '.join(mods[:2])}"
+                return None, "django:no-test-mod", 0
+            test_cmd = f"PYTHONPATH=. python3 tests/runtests.py --parallel=1 -v 0 {' '.join(shlex.quote(m) for m in mods[:2])}"
         else:
             test_cmd = build_swe_test_command(repo, f2p)
 
         mirror = swe_repos_dir / f"{repo.replace('/', '__')}.git"
+        pre_rc = 0
         with tempfile.TemporaryDirectory(prefix="mllm-swe-") as td:
             try:
-                r0 = run_pg(["git", "clone", "--shared", "--no-checkout", str(mirror), td], cwd=td, timeout=20.0, env=clean_sandbox_env())
+                r0 = run_pg(["git", "-c", "safe.directory=*", "clone", "--shared", "--no-checkout", str(mirror), td], cwd=td, timeout=20.0, env=clean_sandbox_env())
                 if r0.returncode != 0:
-                    return None, f"clone-rc-{r0.returncode}"
-                r1 = run_pg(["git", "checkout", "--quiet", base_commit], cwd=td, timeout=20.0, env=clean_sandbox_env())
+                    return None, f"clone-rc-{r0.returncode}", 0
+                r1 = run_pg(["git", "-c", "safe.directory=*", "checkout", "--quiet", base_commit], cwd=td, timeout=20.0, env=clean_sandbox_env())
                 if r1.returncode != 0:
-                    return None, f"checkout-rc-{r1.returncode}"
+                    return None, f"checkout-rc-{r1.returncode}", 0
                 (Path(td) / ".t.patch").write_text(test_patch, encoding="utf8")
                 (Path(td) / ".f.patch").write_text(patch, encoding="utf8")
-                r2 = run_pg(["git", "apply", "--whitespace=nowarn", ".t.patch"], cwd=td, timeout=10.0, env=clean_sandbox_env())
+                r2 = run_pg(["git", "-c", "safe.directory=*", "apply", "--whitespace=nowarn", ".t.patch"], cwd=td, timeout=10.0, env=clean_sandbox_env())
                 if r2.returncode != 0:
-                    return None, "test-patch-apply-fail"
+                    return None, "test-patch-apply-fail", 0
                 # 1) C5 pre-fix check: MUST FAIL BEFORE GOLD PATCH!
                 pre = run_pg(["bash", "-lc", test_cmd], cwd=td, timeout=20.0, env=clean_sandbox_env())
-                if pre.returncode == 0:
-                    return None, "unexpected-pass-before-patch"
+                pre_rc = pre.returncode
+                if pre_rc == 0:
+                    return None, "unexpected-pass-before-patch", 0
                 # 2) Apply official gold patch -> MUST PASS!
-                r3 = run_pg(["git", "apply", "--whitespace=nowarn", ".f.patch"], cwd=td, timeout=10.0, env=clean_sandbox_env())
+                r3 = run_pg(["git", "-c", "safe.directory=*", "apply", "--whitespace=nowarn", ".f.patch"], cwd=td, timeout=10.0, env=clean_sandbox_env())
                 if r3.returncode != 0:
-                    return None, "gold-patch-apply-fail"
+                    return None, "gold-patch-apply-fail", pre_rc
                 post = run_pg(["bash", "-lc", test_cmd], cwd=td, timeout=25.0, env=clean_sandbox_env())
                 if post.returncode != 0:
-                    return None, f"post-patch-rc-{post.returncode}"
+                    return None, f"post-patch-rc-{post.returncode}", pre_rc
             except subprocess.TimeoutExpired:
-                return None, "timeout"
+                return None, "timeout", pre_rc
 
         return {
             "id": f"swe-bench-verified:{iid}",
@@ -1845,14 +2130,16 @@ def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, wo
                 "testCommand": test_cmd,
                 "patchedFiles": extract_patched_files(patch),
             },
-        }, "ok"
+        }, "ok", pre_rc
 
     verified: list[dict[str, Any]] = []
+    verified_pre_rcs: list[int] = []
     skips: Counter[str] = Counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        for task, reason in ex.map(probe_one, pure_rows):
+        for task, reason, pre_rc in ex.map(probe_one, pure_rows):
             if task:
                 verified.append(task)
+                verified_pre_rcs.append(pre_rc)
             else:
                 skips[reason] += 1
 
@@ -1861,8 +2148,8 @@ def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, wo
         # Every single verified SWE task ALREADY proved FAIL before gold_patch and PASS after gold_patch!
         c5 = {
             "taskId": verified[0]["id"],
-            "corruptedExitCode": 1,
-            "falsificationPassed": True,
+            "corruptedExitCode": verified_pre_rcs[0],
+            "falsificationPassed": verified_pre_rcs[0] != 0,
             "detail": "Every verified SWE-bench task failed FAIL_TO_PASS before gold_patch and passed strictly after gold_patch",
         }
 
@@ -1944,7 +2231,7 @@ def main() -> None:
         print(f"\n==> [{did}] syncing & probing (limit={cap}) ...")
         try:
             if did == "convfinqa":
-                tasks, summary = sync_convfinqa(cap, cache_dir)
+                tasks, summary = sync_convfinqa(cap, cache_dir, args.workers)
             elif did == "docfinqa":
                 tasks, summary = sync_docfinqa(cap, cache_dir)
             elif did == "scicode":
@@ -1952,13 +2239,13 @@ def main() -> None:
             elif did == "ds-1000":
                 tasks, summary = sync_ds1000(cap, cache_dir, args.workers)
             elif did == "design2code":
-                tasks, summary = sync_design2code(cap, cache_dir)
+                tasks, summary = sync_design2code(cap, cache_dir, args.workers)
             elif did == "hotpotqa":
-                tasks, summary = sync_hotpotqa(cap, cache_dir)
+                tasks, summary = sync_hotpotqa(cap, cache_dir, args.workers)
             elif did == "deepresearch-9k":
-                tasks, summary = sync_deepresearch_9k(cap, cache_dir)
+                tasks, summary = sync_deepresearch_9k(cap, cache_dir, args.workers)
             elif did == "aa-lcr":
-                tasks, summary = sync_aa_lcr(cap, cache_dir)
+                tasks, summary = sync_aa_lcr(cap, cache_dir, args.workers)
             elif did == "bigcodebench":
                 tasks, summary = sync_bigcodebench(cap, cache_dir, args.workers)
             elif did in ("humaneval-plus", "mbpp-plus"):
@@ -1976,6 +2263,8 @@ def main() -> None:
             if tasks:
                 with gzip.open(out_dir / data_file, "wt", encoding="utf8") as f:
                     json.dump({"datasetId": did, "tasks": tasks}, f)
+            elif (out_dir / data_file).exists():
+                (out_dir / data_file).unlink()
             summary["dataFile"] = data_file
             summary["syncedAt"] = datetime.now(timezone.utc).isoformat()
             manifest["datasets"][did] = summary

@@ -393,7 +393,7 @@ echo "${marker}"`,
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cluster Telemetry — ${userTag} (${runId})</title>
+  <title>Cluster Telemetry — ${userTag.replace(/[&<>"']/g, '')} (${runId})</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --accent: #38bdf8; --border: #334155; }
     body { margin: 0; padding: 24px; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); }
@@ -466,24 +466,59 @@ echo "${marker}"`,
         title: 'Switch to Crisp Light Theme & Add CSV Export Helper',
         promptBody: (_runId, _userTag, dir) =>
           `Update \`${dir}/index.html\` to a clean light-mode palette (\`data-theme="light"\`) and add a \`toCsv()\` export function, then verify via Node.js.`,
-        stepsBuilder: (_runId, _userTag, dir, marker) => [
+        stepsBuilder: (runId, userTag, dir, marker) => [
           {
-            reasoning: 'Updating CSS tokens to light theme and adding `toCsv()` inside the inline script.',
-            assistantLead: 'Upgrading dashboard to light theme and adding CSV export.',
+            reasoning: 'Updating `data-theme` and CSS root tokens to crisp light-mode colors.',
+            assistantLead: 'Switching dashboard palette to light theme.',
             toolName: 'edit',
             args: {
               path: `${dir}/index.html`,
-              oldString: '<html lang="en" data-theme="dark">',
-              newString: '<html lang="en" data-theme="light">',
+              oldString: `<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cluster Telemetry — ${userTag.replace(/[&<>"']/g, '')} (${runId})</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --accent: #38bdf8; --border: #334155; }`,
+              newString: `<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cluster Telemetry — ${userTag.replace(/[&<>"']/g, '')} (${runId})</title>
+  <style>
+    :root { --bg: #f8fafc; --card: #ffffff; --text: #0f172a; --accent: #0284c7; --border: #cbd5e1; }`,
             },
           },
           {
-            reasoning: 'Verifying the light-theme update and CSV helper logic.',
-            assistantLead: 'Verifying light-theme HTML update.',
+            reasoning: 'Adding `toCsv()` export helper to the inline script.',
+            assistantLead: 'Adding `toCsv()` helper inside the inline script.',
+            toolName: 'edit',
+            args: {
+              path: `${dir}/index.html`,
+              oldString: '    function filterNodes(q) {\n      return NODES.filter((n) => n.id.includes(q) || n.role.includes(q));\n    }',
+              newString:
+                '    function filterNodes(q) {\n      return NODES.filter((n) => n.id.includes(q) || n.role.includes(q));\n    }\n    function toCsv(rows = NODES) {\n      return ["id,role,cpu", ...rows.map((r) => `${r.id},${r.role},${r.cpu}`)].join("\\n");\n    }',
+            },
+          },
+          {
+            reasoning: 'Verifying both the light-theme CSS tokens and the new `toCsv()` helper via Node.js.',
+            assistantLead: 'Verifying light-theme HTML update and `toCsv()` output.',
             toolName: 'bash',
             args: {
-              description: 'Verify light theme upgrade',
-              command: `set -euo pipefail && grep -q 'data-theme="light"' "${dir}/index.html" && echo "LIGHT_THEME_OK" && echo "${marker}"`,
+              description: 'Verify light theme and toCsv helper',
+              command: `set -euo pipefail
+node - "${dir}/index.html" <<'JS'
+const fs = require('node:fs');
+const vm = require('node:vm');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+if (!html.includes('data-theme="light"') || !html.includes('--bg: #f8fafc')) throw new Error('Light theme missing');
+const m = html.match(/<script>([\\s\\S]*?)<\\/script>/);
+const ctx = vm.createContext({});
+vm.runInContext(m[1] + '; globalThis.__csv = toCsv();', ctx);
+if (!String(ctx.__csv).includes('id,role,cpu') || !String(ctx.__csv).includes('worker-1,worker,52.1')) throw new Error('toCsv failed');
+console.log('LIGHT_THEME_OK');
+JS
+echo "${marker}"`,
             },
           },
         ],

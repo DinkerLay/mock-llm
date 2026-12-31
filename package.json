@@ -1,0 +1,36 @@
+{
+  "name": "@dinkerlay/mock-llm",
+  "version": "0.1.0",
+  "description": "High-concurrency OpenAI/DeepSeek-compatible Mock LLM server with selectable multi-domain benchmark traces (SWE, TerminalBench, SciCode, Finance, Search Synthesis) and Record & Replay for load-testing AI Agent platforms.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DinkerLay/mock-llm.git"
+  },
+  "bin": {
+    "mock-llm": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "start": "node dist/src/cli.js serve",
+    "dev": "pnpm run build && node dist/src/cli.js serve",
+    "datasets": "pnpm run build && node dist/src/cli.js datasets",
+    "sync": "python3 scripts/sync_datasets.py",
+    "test": "pnpm run build && node --test dist/tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

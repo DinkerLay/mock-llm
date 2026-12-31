@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/catalog/
+data/cache/
+cassettes/*.jsonl
+!cassettes/.gitkeep
+*.log
+.DS_Store
+__pycache__/
+*.pyc

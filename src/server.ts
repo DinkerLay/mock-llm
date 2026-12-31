@@ -1,35 +1,34 @@
 /**
- * High-Concurrency Multi-Protocol Mock LLM Server (`@dinkerlay/mock-llm`).
+ * High-Concurrency Stateful Native-DSH Trace SSE Replayer (`@dinkerlay/mock-llm` v2).
  *
- * Supported LLM Wire Protocols (all sharing ONE canonical scenario/pacing/fault/cassette engine):
+ * Supported LLM Wire Protocols (all sharing ONE canonical `TraceCatalog` + `SessionCursorStore` engine):
  *   1. OpenAI / DeepSeek Chat Completions: `POST /v1/chat/completions`, `/chat/completions`, `GET /v1/models`
  *   2. Anthropic / Claude Messages API:    `POST /v1/messages`, `/messages`, `POST /v1/messages/count_tokens`
  *   3. OpenAI Responses API:               `POST /v1/responses`, `/responses` (stateless + `previous_response_id`)
  *   4. Google Gemini Generative Language:  `POST /v1beta/models/:model:generateContent`,
- *                                          `POST /v1beta/models/:model:streamGenerateContent` (`?alt=sse` & JSON array),
+ *                                          `POST /v1beta/models/:model:streamGenerateContent`,
  *                                          `POST /v1beta/models/:model:countTokens`, `GET /v1beta/models`
- *
- * Features:
- *   - Monotonic-clock token pacing (`tokPerSec`, default 200 tok/s) + TTFT jitter across all 4 protocols
- *   - Native thinking/reasoning + text + tool-calling streaming & non-streaming + exact usage
- *   - Single unified multi-turn scenario engine across 8 selectable coding & non-coding categories
- *   - Record & Replay `.jsonl` cassette store (cross-protocol replay; OpenAI upstream record)
- *   - Seeded deterministic fault injection (429 / 503 / mid-stream drop) in each protocol's native error schema
- *   - Discovery & telemetry endpoints (`/health`, `/metrics`, `/v1/models`, `/v1beta/models`, `/v1/datasets`, `/v1/scenarios`, `/v1/scenarios/sample`)
  */
 
 import crypto from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import {
-  ALL_CATEGORIES,
+  ALL_DEPTH_TIERS,
   ALL_PROFILES,
+  ALL_SCENARIO_CATEGORIES,
+  type DepthTier,
   type MockLlmServerConfig,
 } from './types.js'
 import {
   parseCategoryList,
   parseDatasetList,
-  ScenarioCatalog,
-} from './datasets/registry.js'
+} from './traces/registry.js'
+import { createMulberry32, TraceCatalog } from './traces/catalog.js'
+import {
+  detectAuxiliaryRequest,
+  extractExplicitTag,
+  SessionCursorStore,
+} from './session-store.js'
 import {
   CassetteStore,
   computeRequestFingerprint,
@@ -68,81 +67,7 @@ import {
 
 export { adaptToolCallArgs, resolveToolCallName }
 
-const MAX_REQUEST_BYTES = 8 * 1024 * 1024 // 8 MiB ceiling (supports 100k+ token long-context prompts safely)
-
-const MOCK_TAG_RE = /\[MOCK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\|(\d+)\]/
-const WORK_TAG_RE = /\[WORK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\|(\d+)\]/
-const BENCH_TAG_RE = /\[BENCH\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\]/
-
-type ParsedTag = {
-  readonly scenarioId: string
-  readonly runId: string
-  readonly userTag: string
-  readonly turnIdx: number
-}
-
-function matchPromptTag(text: string): ParsedTag | null {
-  const mMock = MOCK_TAG_RE.exec(text) ?? WORK_TAG_RE.exec(text)
-  if (mMock) {
-    return {
-      scenarioId: mMock[1]!,
-      runId: mMock[2]!,
-      userTag: mMock[3]!,
-      turnIdx: Math.max(0, Number(mMock[4]) || 0),
-    }
-  }
-  const mBench = BENCH_TAG_RE.exec(text)
-  if (mBench) {
-    return {
-      scenarioId: mBench[1]!,
-      runId: mBench[2]!,
-      userTag: mBench[3]!,
-      turnIdx: 0,
-    }
-  }
-  return null
-}
-
-function findLatestUserTag(
-  messages: readonly CanonicalMessage[],
-): { tag: ParsedTag; userMsgIndex: number; promptText: string } | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]
-    if (!m || m.role !== 'user') continue
-    const parsed = matchPromptTag(m.content)
-    if (parsed) return { tag: parsed, userMsgIndex: i, promptText: m.content }
-  }
-  return null
-}
-
-function isAuxiliaryTitlePrompt(messages: readonly CanonicalMessage[]): boolean {
-  const systemText = messages
-    .filter((m) => m.role === 'system')
-    .map((m) => m.content)
-    .join('\n')
-  if (
-    /create a concise title for an ai (coding-)?assistant session|generate a (concise |short )?session title/i.test(
-      systemText,
-    )
-  ) {
-    return true
-  }
-  const userText = messages
-    .filter((m) => m.role === 'user')
-    .map((m) => m.content)
-    .join('\n')
-  return /^generate the session title from this json array/im.test(userText)
-}
-
-function createMulberry32(seed: number): () => number {
-  let state = seed >>> 0
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = Math.imul(state ^ (state >>> 15), 1 | state)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}
+const MAX_REQUEST_BYTES = 32 * 1024 * 1024 // 32 MiB ceiling (supports 1M-token DSH long-context payloads)
 
 class PayloadTooLargeError extends Error {
   constructor(limitBytes: number) {
@@ -172,7 +97,11 @@ function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_REQUEST_BYTES): Pr
         const raw = Buffer.concat(chunks).toString('utf8').trim()
         const parsed: unknown = raw ? JSON.parse(raw) : {}
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          reject(new ProtocolValidationError('Request JSON body must be a JSON object', { code: 'invalid_json_object' }))
+          reject(
+            new ProtocolValidationError('Request JSON body must be a JSON object', {
+              code: 'invalid_json_object',
+            }),
+          )
           return
         }
         resolve(parsed as T)
@@ -249,7 +178,8 @@ function getCodec(protocol: ProtocolId): ProtocolCodec {
 
 export interface RunningMockLlmServer {
   readonly server: http.Server
-  readonly catalog: ScenarioCatalog
+  readonly catalog: TraceCatalog
+  readonly sessions: SessionCursorStore
   readonly port: number
   readonly host: string
   readonly getStats: () => Record<string, unknown>
@@ -284,9 +214,10 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       )
     }
   }
-  const defaultReasoningPolicy = resolveReasoningPolicy(config.reasoning)
 
-  const catalog = new ScenarioCatalog(config.selection)
+  const defaultReasoningPolicy = resolveReasoningPolicy(config.reasoning)
+  const catalog = new TraceCatalog(config.selection)
+  const sessionStore = new SessionCursorStore(catalog, config.sessions)
   const cassetteStore = config.cassette ? new CassetteStore(config.cassette.cassettePath) : null
   const responseHistory = new ResponseHistoryStore()
   const faultRng = createMulberry32(config.faults?.seed ?? 1337)
@@ -295,6 +226,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   const rateMidstreamAbort = Math.max(0, Math.min(1, config.faults?.rateMidstreamAbort ?? 0))
 
   let requestsTotal = 0
+  let auxiliaryRequestsBypassed = 0
   const requestsByProtocol: Record<ProtocolId, number> = {
     'openai-chat': 0,
     'anthropic-messages': 0,
@@ -304,8 +236,6 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   let activeStreams = 0
   let peakActiveStreams = 0
   let toolCallsEmitted = 0
-  let verifiedPassCount = 0
-  let verifiedFailCount = 0
   let injected429Count = 0
   let injected503Count = 0
   let injectedMidstreamAbortCount = 0
@@ -314,7 +244,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   let totalPacedTokens = 0
   let totalStreamSec = 0
   let pacedStreamsCompleted = 0
-  const uniqueScenariosSeen = new Set<string>()
+  const uniqueTracesSeen = new Set<string>()
   const uniqueDatasetsSeen = new Set<string>()
   const uniqueCategoriesSeen = new Set<string>()
 
@@ -372,15 +302,23 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     const created = Math.floor(Date.now() / 1000)
     const promptTokens = estimateCanonicalPromptTokens(canonical)
 
-    // 1. Fast-path auxiliary session auto-titling
-    if (isAuxiliaryTitlePrompt(canonical.messages)) {
+    // 1. INV-2: Fast-path Auxiliary / Title / Compaction Bypass (ZERO session cursor mutation!)
+    const auxKind = detectAuxiliaryRequest(req.headers, canonical)
+    if (auxKind) {
+      auxiliaryRequestsBypassed++
+      const auxContent =
+        auxKind === 'title'
+          ? 'DSH Trace Replay Session'
+          : auxKind === 'compaction'
+            ? 'Compacted summary: prior workspace exploration, tool executions, and intermediate edits completed cleanly. Continue with the remaining verification steps.'
+            : 'Auxiliary task acknowledged.'
       const plan: CanonicalCompletionPlan = {
         id: completionId,
         created,
         model: canonical.model,
         stream: canonical.stream,
         reasoning: '',
-        content: 'Mock LLM Benchmark Session',
+        content: auxContent,
         paceArgs: true,
         promptTokens,
         ttftMs: 15,
@@ -470,10 +408,10 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       }
     }
 
-    const foundTag = findLatestUserTag(canonical.messages)
+    const explicitTag = extractExplicitTag(canonical.messages)
 
-    // 4. Record mode upstream proxy (OpenAI Chat Completions upstream capture -> replays on all 4 protocols)
-    if (cassetteStore && config.cassette?.recordUpstreamUrl && !foundTag) {
+    // 4. Record mode upstream proxy (OpenAI Chat Completions capture -> replays across all 4 protocols)
+    if (cassetteStore && config.cassette?.recordUpstreamUrl && !explicitTag) {
       if (canonical.protocol !== 'openai-chat') {
         codec.sendError(res, {
           status: 400,
@@ -537,176 +475,61 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       return
     }
 
-    // 5. Freeform human interactive prompt (without benchmark scenario tag)
-    if (!foundTag) {
-      const lastUser = [...canonical.messages].reverse().find((m) => m.role === 'user')
-      const userPrompt = (lastUser?.content ?? '').trim().slice(0, 240)
-      const baseFreeformReasoning = `Analyzing interactive prompt ("${userPrompt || 'hello'}") over ${canonical.protocol} and streaming a concise summary at ${config.tokPerSec} tok/s.`
-      const finalFreeformReasoning = synthesizeReasoning({
-        baseReasoning: baseFreeformReasoning,
-        policy: reasoningPolicy,
-        contextHint: userPrompt || 'interactive prompt',
-        seedKey: `${canonical.protocol}|freeform|${userPrompt}`,
-      })
-      activeStreams++
-      peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
-      try {
-        const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
-        const plan: CanonicalCompletionPlan = {
-          id: completionId,
-          created,
-          model: canonical.model,
-          stream: canonical.stream,
-          reasoning: finalFreeformReasoning,
-          content:
-            `Hello from **@dinkerlay/mock-llm** (model \`${config.modelId}\`, protocol \`${canonical.protocol}\`, streaming at **${config.tokPerSec} tok/s**, reasoning \`${reasoningPolicy.effortLabel}\`).\n\n` +
-            `- **Profile**: \`${catalog.profile}\` (**${catalog.scenarios.length}** enabled multi-turn scenarios across **${ALL_CATEGORIES.filter((c) => (catalog.byCategory.get(c)?.length ?? 0) > 0).length}** categories)\n` +
-            `- **Prompt Received**: ${userPrompt || '(empty)'}\n` +
-            `- **Inspect Datasets**: \`GET /v1/datasets\` | **Sample Plans**: \`POST /v1/scenarios/sample\``,
-          paceArgs: true,
-          promptTokens,
-          ttftMs: ttft,
-          tokPerSec: config.tokPerSec,
-          abortMidstream: shouldAbortMidstream,
-          meta: canonical.meta,
-        }
-        const stats = await codec.sendCompletion(res, plan)
-        if (stats.aborted) injectedMidstreamAbortCount++
-        commitResponseChainIfApplicable(canonical, completionId, plan, stats)
-        recordStreamCompletion(
-          plan.promptTokens,
-          stats.completionTokens,
-          stats.pacedTokens,
-          stats.streamSec,
-          canonical.stream && !stats.aborted && !stats.clientDisconnected,
-        )
-      } finally {
-        activeStreams = Math.max(0, activeStreams - 1)
-      }
-      return
-    }
-
-    // 6. Unified Multi-Turn Benchmark Scenario Replay
-    const { tag, userMsgIndex, promptText } = foundTag
-    const scenario = catalog.getScenario(tag.scenarioId)
-    if (!scenario) {
+    // 5. O(1) Stateful Native-DSH Trace Turn-Cursor Resolution
+    const resolved = sessionStore.resolveTurn(req.headers, canonical)
+    if (resolved.kind === 'error') {
       codec.sendError(res, {
-        status: 404,
-        type: 'not_found_error',
-        code: 'scenario_not_found',
-        message: `Unknown or disabled scenario "${tag.scenarioId}". Inspect enabled scenarios at GET /v1/scenarios.`,
-      })
-      return
-    }
-    if (tag.turnIdx >= scenario.turns.length) {
-      codec.sendError(res, {
-        status: 400,
-        type: 'invalid_request_error',
-        code: 'turn_out_of_range',
-        message: `Turn index ${tag.turnIdx} out of range for scenario "${scenario.id}" (turns=${scenario.turns.length}).`,
+        status: resolved.status,
+        type: resolved.status === 404 ? 'not_found_error' : 'invalid_request_error',
+        code: resolved.code,
+        message: resolved.message,
       })
       return
     }
 
-    const turn = scenario.turns[tag.turnIdx]!
-    const steps = turn.buildSteps(tag.runId, tag.userTag)
-    uniqueScenariosSeen.add(scenario.id)
-    uniqueDatasetsSeen.add(scenario.datasetId)
-    uniqueCategoriesSeen.add(scenario.category)
+    uniqueTracesSeen.add(resolved.trace.id)
+    uniqueDatasetsSeen.add(resolved.trace.datasetId)
+    uniqueCategoriesSeen.add(resolved.trace.category)
 
-    const toolMessages = canonical.messages.slice(userMsgIndex + 1).filter((m) => m.role === 'tool')
-    const stepIdx = toolMessages.length
-    const prevToolSnippet =
-      toolMessages.length > 0
-        ? (toolMessages[toolMessages.length - 1]?.content ?? '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 160)
-        : ''
+    const finalReasoning = synthesizeReasoning({
+      baseReasoning: resolved.reasoning,
+      policy: reasoningPolicy,
+      contextHint: `${resolved.trace.id} step ${resolved.stepIndex + 1}/${resolved.trace.steps.length}`,
+      seedKey: `${resolved.sessionKey}|${resolved.trace.id}|s${resolved.stepIndex}|j${resolved.isJobWaitPoll ? 1 : 0}`,
+    })
 
     activeStreams++
     peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
     try {
       const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
-      if (stepIdx < steps.length) {
-        const step = steps[stepIdx]!
-        const callId = `call_${tag.runId}_t${tag.turnIdx}_${stepIdx}`
-        const resolvedToolName = resolveToolCallName(step.toolName, canonical.tools)
-        const adaptedArgs = adaptToolCallArgs(step.toolName, step.args, canonical.tools)
-        const argsJson = JSON.stringify(adaptedArgs)
-        const groundedReasoning = prevToolSnippet
-          ? `Observed prior tool output: "${prevToolSnippet}". ${step.reasoning}`
-          : step.reasoning
-        const finalStepReasoning = synthesizeReasoning({
-          baseReasoning: groundedReasoning,
-          policy: reasoningPolicy,
-          contextHint: `${scenario.id} step ${stepIdx + 1}/${steps.length} (${resolvedToolName})`,
-          seedKey: `${scenario.id}|${tag.runId}|t${tag.turnIdx}|s${stepIdx}`,
-        })
-        toolCallsEmitted++
-        const plan: CanonicalCompletionPlan = {
-          id: completionId,
-          created,
-          model: canonical.model,
-          stream: canonical.stream,
-          reasoning: finalStepReasoning,
-          content: step.assistantLead,
-          toolCalls: [{ id: callId, name: resolvedToolName, arguments: argsJson }],
-          paceArgs: step.paceArgs !== false,
-          promptTokens,
-          ttftMs: ttft,
-          tokPerSec: config.tokPerSec,
-          abortMidstream: shouldAbortMidstream,
-          meta: canonical.meta,
-        }
-        const stats = await codec.sendCompletion(res, plan)
-        if (stats.aborted) injectedMidstreamAbortCount++
-        commitResponseChainIfApplicable(canonical, completionId, plan, stats)
-        recordStreamCompletion(
-          plan.promptTokens,
-          stats.completionTokens,
-          stats.pacedTokens,
-          stats.streamSec,
-          canonical.stream && !stats.aborted && !stats.clientDisconnected,
-        )
-      } else {
-        const allToolText = toolMessages.map((m) => m.content).join('\n')
-        const verification = turn.verifyToolOutputs(tag.runId, allToolText, promptText)
-        if (verification.passed) verifiedPassCount++
-        else verifiedFailCount++
-
-        const finalResp = turn.buildFinalResponse(tag.runId, verification)
-        const finalSummaryReasoning = synthesizeReasoning({
-          baseReasoning: finalResp.reasoning,
-          policy: reasoningPolicy,
-          contextHint: `${scenario.id} final verification (${verification.passed ? 'PASS' : 'FAIL'})`,
-          seedKey: `${scenario.id}|${tag.runId}|t${tag.turnIdx}|final`,
-        })
-        const plan: CanonicalCompletionPlan = {
-          id: completionId,
-          created,
-          model: canonical.model,
-          stream: canonical.stream,
-          reasoning: finalSummaryReasoning,
-          content: finalResp.content,
-          paceArgs: true,
-          promptTokens,
-          ttftMs: ttft,
-          tokPerSec: config.tokPerSec,
-          abortMidstream: shouldAbortMidstream,
-          meta: canonical.meta,
-        }
-        const stats = await codec.sendCompletion(res, plan)
-        if (stats.aborted) injectedMidstreamAbortCount++
-        commitResponseChainIfApplicable(canonical, completionId, plan, stats)
-        recordStreamCompletion(
-          plan.promptTokens,
-          stats.completionTokens,
-          stats.pacedTokens,
-          stats.streamSec,
-          canonical.stream && !stats.aborted && !stats.clientDisconnected,
-        )
+      const plan: CanonicalCompletionPlan = {
+        id: completionId,
+        created,
+        model: canonical.model,
+        stream: canonical.stream,
+        reasoning: finalReasoning,
+        content: resolved.content,
+        ...(resolved.toolCalls.length > 0 ? { toolCalls: resolved.toolCalls } : {}),
+        paceArgs: true,
+        promptTokens: resolved.promptTokensHint ?? promptTokens,
+        ttftMs: ttft,
+        tokPerSec: config.tokPerSec,
+        abortMidstream: shouldAbortMidstream,
+        meta: canonical.meta,
       }
+      if (resolved.toolCalls.length > 0) {
+        toolCallsEmitted += resolved.toolCalls.length
+      }
+      const stats = await codec.sendCompletion(res, plan)
+      if (stats.aborted) injectedMidstreamAbortCount++
+      commitResponseChainIfApplicable(canonical, completionId, plan, stats)
+      recordStreamCompletion(
+        plan.promptTokens,
+        stats.completionTokens,
+        stats.pacedTokens,
+        stats.streamSec,
+        canonical.stream && !stats.aborted && !stats.clientDisconnected,
+      )
     } finally {
       activeStreams = Math.max(0, activeStreams - 1)
     }
@@ -715,24 +538,31 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   const buildHealthPayload = () => {
     const avgTokPerSec =
       totalStreamSec > 0 ? Math.round((totalPacedTokens / totalStreamSec) * 10) / 10 : config.tokPerSec
-    const scenariosByCategory: Record<string, number> = {}
-    for (const c of ALL_CATEGORIES) {
-      scenariosByCategory[c] = catalog.byCategory.get(c)?.length ?? 0
+    const tracesByCategory: Record<string, number> = {}
+    for (const c of ALL_SCENARIO_CATEGORIES) {
+      tracesByCategory[c] = catalog.byCategory.get(c)?.length ?? 0
     }
-    const scenariosByDataset: Record<string, number> = {}
+    const tracesByDepth: Record<string, number> = {}
+    for (const d of ALL_DEPTH_TIERS) {
+      tracesByDepth[d] = catalog.byDepth.get(d)?.length ?? 0
+    }
+    const tracesByDataset: Record<string, number> = {}
     for (const st of catalog.datasetStatuses) {
-      if (st.loadedScenarios > 0) scenariosByDataset[st.metadata.id] = st.loadedScenarios
+      if (st.loadedTraces > 0) tracesByDataset[st.metadata.id] = st.loadedTraces
     }
+    const sessionStats = sessionStore.getStats()
     return {
       ok: true,
       service: 'mock-llm',
-      version: '0.2.0',
+      version: '2.0.0',
+      architecture: 'native-dsh-trace-replayer-v2',
       model: config.modelId,
       supportedProtocols: [...ALL_PROTOCOLS],
       profile: catalog.profile,
-      loadedScenariosTotal: catalog.scenarios.length,
-      scenariosByCategory,
-      scenariosByDataset,
+      loadedTracesTotal: catalog.traces.length,
+      tracesByCategory,
+      tracesByDepth,
+      tracesByDataset,
       effectiveCategoryWeights: catalog.effectiveWeights,
       configuredTtftMs: config.ttftMs,
       configuredTokPerSec: config.tokPerSec,
@@ -745,22 +575,28 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       actualAvgTokPerSec: avgTokPerSec,
       pacedStreamsCompleted,
       requestsTotal,
+      auxiliaryRequestsBypassed,
       requestsByProtocol: { ...requestsByProtocol },
       activeStreams,
       peakActiveStreams,
+      activeSessions: sessionStats.activeSessions,
+      maxSessions: sessionStats.maxSessions,
+      sessionsCreated: sessionStats.sessionsCreated,
+      sessionsEvicted: sessionStats.sessionsEvicted,
+      sessionChainsTotal: sessionStats.sessionChainsTotal,
+      jobWaitPollsEmitted: sessionStats.jobWaitPollsEmitted,
+      undeclaredToolsFiltered: sessionStats.undeclaredToolsFiltered,
       responsesChainCacheSize: responseHistory.size,
       totalPromptTokens,
       totalCompletionTokens,
       totalPacedTokens,
       toolCallsEmitted,
-      verifiedPassCount,
-      verifiedFailCount,
       injectedFaults: {
         http429: injected429Count,
         http503: injected503Count,
         midstreamAbort: injectedMidstreamAbortCount,
       },
-      uniqueScenariosExecuted: uniqueScenariosSeen.size,
+      uniqueTracesExecuted: uniqueTracesSeen.size,
       uniqueDatasetsExecuted: [...uniqueDatasetsSeen].sort(),
       uniqueCategoriesExecuted: [...uniqueCategoriesSeen].sort(),
       cassette: cassetteStore
@@ -770,6 +606,132 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           }
         : null,
     }
+  }
+
+  const handleTracesList = (url: URL, res: ServerResponse) => {
+    const dsParam = url.searchParams.get('dataset')
+    const catParam = url.searchParams.get('category')
+    const depthParam = url.searchParams.get('depth')
+    const offsetRaw = url.searchParams.get('offset')
+    const limitRaw = url.searchParams.get('limit')
+
+    let offset = 0
+    if (offsetRaw !== null) {
+      const parsed = offsetRaw.trim().length > 0 ? Number(offsetRaw) : Number.NaN
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid query parameter "offset": "${offsetRaw}" (expected non-negative integer)`)
+      }
+      offset = parsed
+    }
+    let limit = 200
+    if (limitRaw !== null) {
+      const parsed = limitRaw.trim().length > 0 ? Number(limitRaw) : Number.NaN
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 2000) {
+        throw new Error(`Invalid query parameter "limit": "${limitRaw}" (expected integer in 1..2000)`)
+      }
+      limit = parsed
+    }
+    let depthTier: DepthTier | undefined
+    if (depthParam !== null && depthParam.trim().length > 0) {
+      if (!(ALL_DEPTH_TIERS as readonly string[]).includes(depthParam)) {
+        throw new Error(`Invalid query parameter "depth": "${depthParam}" (expected short|medium|long)`)
+      }
+      depthTier = depthParam as DepthTier
+    }
+
+    const datasetIds = dsParam ? parseDatasetList(dsParam) : undefined
+    const categories = catParam ? parseCategoryList(catParam) : undefined
+
+    const result = catalog.listDescriptors({ datasetIds, categories, depthTier, offset, limit })
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify(result))
+  }
+
+  const handleTracesSample = async (req: IncomingMessage, res: ServerResponse) => {
+    const body = await readJsonBody<{
+      count?: unknown
+      seed?: unknown
+      mode?: unknown
+      categories?: string[] | string
+      datasets?: string[] | string
+      depthTier?: unknown
+      chainTurns?: unknown
+      multiTurnRatio?: unknown
+      userTag?: string
+    }>(req)
+
+    let count = 10
+    if (body.count !== undefined) {
+      if (typeof body.count !== 'number' || !Number.isInteger(body.count) || body.count < 1 || body.count > 10_000) {
+        throw new Error(`Invalid "count": ${JSON.stringify(body.count)} (expected integer in 1..10000)`)
+      }
+      count = body.count
+    }
+    let seed = 20261231
+    if (body.seed !== undefined) {
+      if (typeof body.seed !== 'number' || !Number.isFinite(body.seed)) {
+        throw new Error(`Invalid "seed": ${JSON.stringify(body.seed)} (expected finite number)`)
+      }
+      seed = body.seed
+    }
+    let mode: 'weighted' | 'drain-all' = 'weighted'
+    if (body.mode !== undefined) {
+      if (body.mode !== 'weighted' && body.mode !== 'drain-all') {
+        throw new Error(`Invalid "mode": ${JSON.stringify(body.mode)} (expected "weighted" or "drain-all")`)
+      }
+      mode = body.mode
+    }
+    let chainTurns = 1
+    if (body.chainTurns !== undefined) {
+      if (
+        typeof body.chainTurns !== 'number' ||
+        !Number.isInteger(body.chainTurns) ||
+        body.chainTurns < 1 ||
+        body.chainTurns > 10
+      ) {
+        throw new Error(`Invalid "chainTurns": ${JSON.stringify(body.chainTurns)} (expected integer in 1..10)`)
+      }
+      chainTurns = body.chainTurns
+    }
+    let multiTurnRatio: number | undefined
+    if (body.multiTurnRatio !== undefined) {
+      if (typeof body.multiTurnRatio !== 'number' || !Number.isFinite(body.multiTurnRatio) || body.multiTurnRatio < 0 || body.multiTurnRatio > 1) {
+        throw new Error(`Invalid "multiTurnRatio": ${JSON.stringify(body.multiTurnRatio)} (expected number in [0, 1])`)
+      }
+      multiTurnRatio = body.multiTurnRatio
+    }
+    let depthTier: DepthTier | undefined
+    if (body.depthTier !== undefined) {
+      if (typeof body.depthTier !== 'string' || !(ALL_DEPTH_TIERS as readonly string[]).includes(body.depthTier)) {
+        throw new Error(`Invalid "depthTier": ${JSON.stringify(body.depthTier)} (expected short|medium|long)`)
+      }
+      depthTier = body.depthTier as DepthTier
+    }
+
+    const categories = Array.isArray(body.categories)
+      ? parseCategoryList(body.categories.join(','))
+      : typeof body.categories === 'string'
+        ? parseCategoryList(body.categories)
+        : undefined
+    const datasets = Array.isArray(body.datasets)
+      ? parseDatasetList(body.datasets.join(','))
+      : typeof body.datasets === 'string'
+        ? parseDatasetList(body.datasets)
+        : undefined
+
+    const plans = catalog.samplePlans({
+      count,
+      seed,
+      mode,
+      categories,
+      datasets,
+      depthTier,
+      chainTurns,
+      multiTurnRatio,
+      userTag: typeof body.userTag === 'string' && body.userTag.length > 0 ? body.userTag : 'bench',
+    })
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ count: plans.length, items: plans }))
   }
 
   const server = http.createServer((req, res) => {
@@ -802,23 +764,28 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
             '# HELP mock_llm_active_streams Currently active streaming responses',
             '# TYPE mock_llm_active_streams gauge',
             `mock_llm_active_streams ${h.activeStreams}`,
+            '# HELP mock_llm_active_sessions Currently active stateful replay sessions',
+            '# TYPE mock_llm_active_sessions gauge',
+            `mock_llm_active_sessions ${h.activeSessions}`,
+            '# HELP mock_llm_session_chains_total Total multi-turn session chains executed',
+            '# TYPE mock_llm_session_chains_total counter',
+            `mock_llm_session_chains_total ${h.sessionChainsTotal}`,
+            '# HELP mock_llm_job_wait_polls_total Total native DSH background job_output wait polls emitted',
+            '# TYPE mock_llm_job_wait_polls_total counter',
+            `mock_llm_job_wait_polls_total ${h.jobWaitPollsEmitted}`,
             '# HELP mock_llm_actual_tok_per_sec Observed per-stream completion speed',
             '# TYPE mock_llm_actual_tok_per_sec gauge',
             `mock_llm_actual_tok_per_sec ${h.actualAvgTokPerSec}`,
-            '# HELP mock_llm_verified_total Tool-verified turn outcomes',
-            '# TYPE mock_llm_verified_total counter',
-            `mock_llm_verified_total{status="pass"} ${h.verifiedPassCount}`,
-            `mock_llm_verified_total{status="fail"} ${h.verifiedFailCount}`,
-            '# HELP mock_llm_scenarios_loaded Total enabled scenarios loaded',
-            '# TYPE mock_llm_scenarios_loaded gauge',
-            `mock_llm_scenarios_loaded ${h.loadedScenariosTotal}`,
+            '# HELP mock_llm_traces_loaded Total enabled native DSH traces loaded',
+            '# TYPE mock_llm_traces_loaded gauge',
+            `mock_llm_traces_loaded ${h.loadedTracesTotal}`,
           ]
           res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' })
           res.end(`${lines.join('\n')}\n`)
           return
         }
 
-        // 3. OpenAI & Anthropic Compatible Models Discovery (`GET /v1/models`, `GET /models`, `GET /v1/models/:model`)
+        // 3. OpenAI & Anthropic Compatible Models Discovery
         if ((pathname === '/v1/models' || pathname === '/models') && method === 'GET') {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(
@@ -872,25 +839,27 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           return
         }
 
-        // 4. Selectable Public Datasets Discovery
+        // 4. Selectable Native DSH Datasets Discovery
         if (pathname === '/v1/datasets' && method === 'GET') {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(
             JSON.stringify({
               profile: catalog.profile,
               availableProfiles: ALL_PROFILES,
-              availableCategories: ALL_CATEGORIES,
+              availableCategories: ALL_SCENARIO_CATEGORIES,
+              availableDepthTiers: ALL_DEPTH_TIERS,
               supportedProtocols: [...ALL_PROTOCOLS],
               effectiveCategoryWeights: catalog.effectiveWeights,
-              totalLoadedScenarios: catalog.scenarios.length,
+              totalLoadedTraces: catalog.traces.length,
               datasets: catalog.datasetStatuses.map((s) => ({
                 ...s.metadata,
                 available: s.available,
                 enabled: s.enabled,
-                loadedScenarios: s.loadedScenarios,
+                loadedTraces: s.loadedTraces,
+                uniqueTasks: s.uniqueTasks,
                 totalUpstream: s.totalUpstream,
                 skippedCount: s.skippedCount,
-                c5Falsified: s.c5Falsified,
+                depthCounts: s.depthCounts,
                 ...(s.syncError ? { syncError: s.syncError } : {}),
               })),
             }),
@@ -898,96 +867,15 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           return
         }
 
-        // 5. Scenarios Listing
-        if (pathname === '/v1/scenarios' && method === 'GET') {
-          const dsParam = url.searchParams.get('dataset')
-          const catParam = url.searchParams.get('category')
-          const domainParam = url.searchParams.get('domain')
-          const offsetRaw = url.searchParams.get('offset')
-          const limitRaw = url.searchParams.get('limit')
-
-          let offset = 0
-          if (offsetRaw !== null) {
-            const parsed = offsetRaw.trim().length > 0 ? Number(offsetRaw) : Number.NaN
-            if (!Number.isInteger(parsed) || parsed < 0) {
-              throw new Error(`Invalid query parameter "offset": "${offsetRaw}" (expected non-negative integer)`)
-            }
-            offset = parsed
-          }
-          let limit = 200
-          if (limitRaw !== null) {
-            const parsed = limitRaw.trim().length > 0 ? Number(limitRaw) : Number.NaN
-            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 2000) {
-              throw new Error(`Invalid query parameter "limit": "${limitRaw}" (expected integer in 1..2000)`)
-            }
-            limit = parsed
-          }
-          if (domainParam !== null && domainParam !== 'coding' && domainParam !== 'non-coding') {
-            throw new Error(`Invalid query parameter "domain": "${domainParam}" (expected "coding" or "non-coding")`)
-          }
-
-          const datasetIds = dsParam ? parseDatasetList(dsParam) : undefined
-          const categories = catParam ? parseCategoryList(catParam) : undefined
-          const domain =
-            domainParam === 'coding' || domainParam === 'non-coding' ? domainParam : undefined
-
-          const result = catalog.listDescriptors({ datasetIds, categories, domain, offset, limit })
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify(result))
+        // 5. Traces Listing (`/v1/traces` + compatible alias `/v1/scenarios`)
+        if ((pathname === '/v1/traces' || pathname === '/v1/scenarios') && method === 'GET') {
+          handleTracesList(url, res)
           return
         }
 
-        // 6. Deterministic Multi-Turn Scenario Sampler for External Load Drivers
-        if (pathname === '/v1/scenarios/sample' && method === 'POST') {
-          const body = await readJsonBody<{
-            count?: unknown
-            seed?: unknown
-            mode?: unknown
-            categories?: string[] | string
-            datasets?: string[] | string
-            userTag?: string
-          }>(req)
-          let count = 10
-          if (body.count !== undefined) {
-            if (typeof body.count !== 'number' || !Number.isInteger(body.count) || body.count < 1 || body.count > 10_000) {
-              throw new Error(`Invalid "count": ${JSON.stringify(body.count)} (expected integer in 1..10000)`)
-            }
-            count = body.count
-          }
-          let seed = 20261231
-          if (body.seed !== undefined) {
-            if (typeof body.seed !== 'number' || !Number.isFinite(body.seed)) {
-              throw new Error(`Invalid "seed": ${JSON.stringify(body.seed)} (expected finite number)`)
-            }
-            seed = body.seed
-          }
-          let mode: 'weighted' | 'drain-all' = 'weighted'
-          if (body.mode !== undefined) {
-            if (body.mode !== 'weighted' && body.mode !== 'drain-all') {
-              throw new Error(`Invalid "mode": ${JSON.stringify(body.mode)} (expected "weighted" or "drain-all")`)
-            }
-            mode = body.mode
-          }
-          const categories = Array.isArray(body.categories)
-            ? parseCategoryList(body.categories.join(','))
-            : typeof body.categories === 'string'
-              ? parseCategoryList(body.categories)
-              : undefined
-          const datasets = Array.isArray(body.datasets)
-            ? parseDatasetList(body.datasets.join(','))
-            : typeof body.datasets === 'string'
-              ? parseDatasetList(body.datasets)
-              : undefined
-          const plans = catalog.samplePlans({
-            count,
-            seed,
-            mode,
-            categories,
-            datasets,
-            userTag: typeof body.userTag === 'string' && body.userTag.length > 0 ? body.userTag : 'bench',
-          })
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ count: plans.length, items: plans }))
+        // 6. Deterministic Traffic-Mix Sampler (`/v1/traces/sample` + compatible alias `/v1/scenarios/sample`)
+        if ((pathname === '/v1/traces/sample' || pathname === '/v1/scenarios/sample') && method === 'POST') {
+          await handleTracesSample(req, res)
           return
         }
 
@@ -1096,7 +984,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                   message: err.message,
                 }
               : err instanceof SyntaxError ||
-                  (err instanceof Error && /Unknown|Invalid|No enabled scenarios/.test(err.message))
+                  (err instanceof Error && /Unknown|Invalid|No enabled/.test(err.message))
                 ? {
                     status: 400,
                     type: 'invalid_request_error',
@@ -1132,6 +1020,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   return {
     server,
     catalog,
+    sessions: sessionStore,
     host: config.host,
     port: actualPort,
     getStats: buildHealthPayload,

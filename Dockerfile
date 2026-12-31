@@ -2,10 +2,7 @@ FROM node:22-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    git \
     python3 \
-    python3-numpy \
-    python3-pytest \
   && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g pnpm@12.21.0
@@ -17,7 +14,7 @@ RUN pnpm install --frozen-lockfile
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY cassettes/.gitkeep ./cassettes/.gitkeep
-RUN pnpm run build && chmod +x scripts/sync_datasets.py
+RUN pnpm run build && chmod +x scripts/sync_dsh_traces.py
 
 ENV NODE_ENV=production \
     MOCK_LLM_HOST=0.0.0.0 \
@@ -25,6 +22,7 @@ ENV NODE_ENV=production \
     MOCK_LLM_MODEL=mock-llm-v1 \
     MOCK_LLM_TOK_PER_SEC=200 \
     MOCK_LLM_TTFT_MS=320 \
+    MOCK_LLM_REASONING_EFFORT=recorded \
     MOCK_LLM_PROFILE=balanced \
     MOCK_LLM_CATALOG_DIR=/app/data/catalog
 

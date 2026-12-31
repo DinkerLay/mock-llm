@@ -29,7 +29,8 @@ export const REASONING_EFFORT_PRESETS: Readonly<
   Record<ReasoningEffort, { readonly minTokens: number; readonly maxTokens: number }>
 > = {
   none: { minTokens: 0, maxTokens: 0 },
-  short: { minTokens: 0, maxTokens: 0 }, // special sentinel: keep base reasoning verbatim
+  short: { minTokens: 0, maxTokens: 0 }, // special sentinel: keep recorded trace reasoning verbatim
+  recorded: { minTokens: 0, maxTokens: 0 }, // canonical alias for verbatim recorded reasoning
   low: { minTokens: 200, maxTokens: 600 },
   medium: { minTokens: 600, maxTokens: 2_000 },
   high: { minTokens: 2_000, maxTokens: 6_000 },
@@ -39,6 +40,7 @@ export const REASONING_EFFORT_PRESETS: Readonly<
 export const ALL_REASONING_EFFORTS: readonly ReasoningEffort[] = [
   'none',
   'short',
+  'recorded',
   'low',
   'medium',
   'high',
@@ -117,7 +119,9 @@ export function resolveReasoningPolicy(
   // 2. Per-request effort preset
   if (requestOverride?.effort) {
     if (requestOverride.effort === 'none') return { mode: 'none', minTokens: 0, maxTokens: 0, effortLabel: 'none' }
-    if (requestOverride.effort === 'short') return { mode: 'short', minTokens: 0, maxTokens: 0, effortLabel: 'short' }
+    if (requestOverride.effort === 'short' || requestOverride.effort === 'recorded') {
+      return { mode: 'short', minTokens: 0, maxTokens: 0, effortLabel: requestOverride.effort }
+    }
     const p = REASONING_EFFORT_PRESETS[requestOverride.effort]
     return { mode: 'range', minTokens: p.minTokens, maxTokens: p.maxTokens, effortLabel: requestOverride.effort }
   }
@@ -130,10 +134,12 @@ export function resolveReasoningPolicy(
     return { mode: 'range', minTokens: minT, maxTokens: maxT, effortLabel: `custom:${minT}-${maxT}` }
   }
 
-  // 4. Server-wide effort preset (default: `short` for 100% backwards compatibility)
+  // 4. Server-wide effort preset (default: `recorded` / `short` keeps authentic trace reasoning verbatim)
   const effort = serverConfig?.effort ?? 'short'
   if (effort === 'none') return { mode: 'none', minTokens: 0, maxTokens: 0, effortLabel: 'none' }
-  if (effort === 'short') return { mode: 'short', minTokens: 0, maxTokens: 0, effortLabel: 'short' }
+  if (effort === 'short' || effort === 'recorded') {
+    return { mode: 'short', minTokens: 0, maxTokens: 0, effortLabel: effort }
+  }
   const p = REASONING_EFFORT_PRESETS[effort]
   return { mode: 'range', minTokens: p.minTokens, maxTokens: p.maxTokens, effortLabel: effort }
 }

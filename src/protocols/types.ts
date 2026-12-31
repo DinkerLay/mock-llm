@@ -62,7 +62,7 @@ export interface CanonicalRequest {
   readonly chainHistoryBase?: readonly CanonicalMessage[]
   /** Optional per-request reasoning length override parsed from native SDK fields or HTTP headers. */
   readonly reasoningOverride?: {
-    readonly effort?: 'none' | 'short' | 'low' | 'medium' | 'high' | 'max'
+    readonly effort?: 'none' | 'short' | 'recorded' | 'low' | 'medium' | 'high' | 'max'
     readonly minTokens?: number
     readonly maxTokens?: number
   }

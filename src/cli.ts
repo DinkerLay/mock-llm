@@ -1,42 +1,27 @@
 #!/usr/bin/env node
 /**
- * CLI Entrypoint for `@dinkerlay/mock-llm`.
- *
- * Commands:
- *   mock-llm serve    [--host=0.0.0.0] [--port=4900] [--model=mock-llm-v1]
- *                     [--tok-per-sec=200] [--ttft-ms=320]
- *                     [--profile=balanced|starter|coding|non-coding|full]
- *                     [--datasets=convfinqa,scicode,swe-bench-verified,...]
- *                     [--categories=swe-repo,finance,search-synthesis,...]
- *                     [--weights=finance=0.3,swe-repo=0.2,...]
- *                     [--catalog-dir=./data/catalog]
- *                     [--cassette=./cassettes/session.jsonl]
- *                     [--record-upstream=https://api.deepseek.com/v1]
- *                     [--record-api-key-env=DEEPSEEK_API_KEY]
- *                     [--fault-429=0] [--fault-503=0] [--fault-midstream=0]
- *   mock-llm datasets [--catalog-dir=./data/catalog] [--json]
- *   mock-llm sync     [forwarded args to scripts/sync_datasets.py]
+ * CLI Entrypoint for `@dinkerlay/mock-llm` v2 — Native DSH Trace Stateful Turn-Cursor Replayer.
  */
 
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  ALL_CATEGORIES,
   ALL_PROFILES,
-  type CategoryId,
-  type DatasetId,
+  ALL_SCENARIO_CATEGORIES,
   type ProfileId,
+  type ScenarioCategoryId,
+  type TraceDatasetId,
 } from './types.js'
 import {
-  DATASET_REGISTRY,
-  DEFAULT_CATALOG_DIR,
   parseCategoryList,
   parseCategoryWeights,
   parseDatasetList,
-  ScenarioCatalog,
+  TRACE_DATASET_REGISTRY,
   validateProfile,
-} from './datasets/registry.js'
+} from './traces/registry.js'
+import { DEFAULT_CATALOG_DIR, TraceCatalog } from './traces/catalog.js'
 import {
   MAX_REASONING_TOKENS_CEILING,
   resolveReasoningPolicy,
@@ -108,12 +93,12 @@ function redactUrlForLog(rawUrl: string): string {
 }
 
 function printHelp(): void {
-  console.log(`@dinkerlay/mock-llm — Selectable Multi-Domain Trace-Replay Mock LLM Server
+  console.log(`@dinkerlay/mock-llm v2 — Native DSH Trace Stateful Turn-Cursor SSE Replayer
 
 Usage:
-  mock-llm serve [options]       Start multi-protocol (OpenAI Chat/Responses, Anthropic, Gemini) Mock LLM server
-  mock-llm datasets [--json]     List all selectable public datasets and local sync status
-  mock-llm sync [options]        Sync & C5-verify selected public datasets into data/catalog/
+  mock-llm serve [options]       Start 4-protocol stateful Native DSH Trace Replayer
+  mock-llm datasets [--json]     List all verified native DSH trace datasets & local sync status
+  mock-llm sync [options]        Sync native DSH traces from Hugging Face into data/catalog/
 
 Serve Options:
   --host=0.0.0.0                 Bind host (env: MOCK_LLM_HOST)
@@ -121,15 +106,19 @@ Serve Options:
   --model=mock-llm-v1            Model ID exposed in /v1/models (env: MOCK_LLM_MODEL)
   --tok-per-sec=200              Monotonic streaming token rate (env: MOCK_LLM_TOK_PER_SEC)
   --ttft-ms=320                  Mean time-to-first-token ms ±25% (env: MOCK_LLM_TTFT_MS)
-  --reasoning-effort=short       Reasoning length preset: none|short|low|medium|high|max (env: MOCK_LLM_REASONING_EFFORT)
+  --reasoning-effort=recorded    Reasoning mode: none|recorded|short|low|medium|high|max (env: MOCK_LLM_REASONING_EFFORT)
   --reasoning-min-tokens=N       Explicit min reasoning tokens/call 0..32000 (env: MOCK_LLM_REASONING_MIN_TOKENS)
   --reasoning-max-tokens=N       Explicit max reasoning tokens/call 0..32000 (env: MOCK_LLM_REASONING_MAX_TOKENS)
   --profile=balanced             Preset: ${ALL_PROFILES.join(' | ')} (env: MOCK_LLM_PROFILE)
-  --datasets=id1,id2             Explicit selectable datasets (comma-separated or "all")
-  --categories=c1,c2             Filter categories: ${ALL_CATEGORIES.join(', ')}
-  --weights=cat=0.3,...          Custom sampling weights per category
-  --no-builtin-starter           Disable zero-download starter gap-fill scenarios
-  --catalog-dir=./data/catalog   Path to synced dataset catalog
+  --datasets=id1,id2             Explicit trace datasets (comma-separated, "mit", or "all")
+  --categories=c1,c2             Filter categories: ${ALL_SCENARIO_CATEGORIES.join(', ')}
+  --weights=cat=0.3,...          Custom 7-category traffic-mix weights (env: MOCK_LLM_WEIGHTS)
+  --no-builtin-starter           Disable zero-download built-in starter gap-fill traces
+  --catalog-dir=./data/catalog   Path to synced trace catalog (env: MOCK_LLM_CATALOG_DIR)
+  --max-sessions=10000           Bounded LRU session cursor cache capacity (env: MOCK_LLM_MAX_SESSIONS)
+  --session-ttl-ms=1800000       Idle session cursor TTL in ms (env: MOCK_LLM_SESSION_TTL_MS)
+  --max-job-wait-polls=8         Max consecutive job_output wait polls per step (env: MOCK_LLM_MAX_JOB_WAIT_POLLS)
+  --no-normalize-paths           Disable container-absolute (/app/, /workspace/) path normalization
   --cassette=./cassettes/a.jsonl Enable offline Record & Replay cassette store
   --record-upstream=URL          Proxy & record unmatched requests to upstream OpenAI/DeepSeek API
   --record-api-key-env=ENV_VAR   Env var holding upstream Bearer token for recording
@@ -142,7 +131,7 @@ Serve Options:
 async function cmdDatasets(argv: readonly string[]): Promise<void> {
   const flags = parseFlags(argv)
   const catalogDir = flagStr(flags, 'catalog-dir', 'MOCK_LLM_CATALOG_DIR') ?? DEFAULT_CATALOG_DIR
-  const catalog = new ScenarioCatalog({ profile: 'full', catalogDir, includeBuiltinStarter: true })
+  const catalog = new TraceCatalog({ profile: 'full', catalogDir, includeBuiltinStarter: true })
 
   if (flags.json) {
     console.log(
@@ -150,7 +139,7 @@ async function cmdDatasets(argv: readonly string[]): Promise<void> {
         {
           catalogDir,
           profiles: ALL_PROFILES,
-          categories: ALL_CATEGORIES,
+          categories: ALL_SCENARIO_CATEGORIES,
           datasets: catalog.datasetStatuses,
         },
         null,
@@ -160,43 +149,46 @@ async function cmdDatasets(argv: readonly string[]): Promise<void> {
     return
   }
 
-  console.log(`\nSelectable Public Datasets (catalogDir=${catalogDir})\n`)
+  console.log(`\nVerified Native DSH Trace Datasets (catalogDir=${catalogDir})\n`)
   console.log(
-    `${'DATASET ID'.padEnd(24)} ${'CATEGORY'.padEnd(17)} ${'DOMAIN'.padEnd(11)} ${'SYNCED'.padEnd(8)} ${'C5'.padEnd(5)} ${'LICENSE'.padEnd(12)} NAME`,
+    `${'DATASET ID'.padEnd(26)} ${'TIER'.padEnd(9)} ${'SYNCED'.padEnd(8)} ${'TASKS'.padEnd(7)} ${'LICENSE'.padEnd(14)} NAME`,
   )
-  console.log('-'.repeat(110))
+  console.log('-'.repeat(112))
   for (const s of catalog.datasetStatuses) {
     const m = s.metadata
-    const isStarter = m.id === 'builtin-starter'
-    const catLabel = isStarter ? 'all-8' : m.category
-    const domLabel = isStarter ? 'mixed' : m.domain
-    const syncedStr = isStarter ? `${s.totalUpstream} built` : s.available ? String(s.loadedScenarios) : 'not-sync'
-    const c5Str = s.available ? (s.c5Falsified ? 'PASS' : 'NO') : '-'
+    const syncedStr =
+      m.id === 'builtin-starter'
+        ? s.loadedTraces > 0
+          ? `${s.loadedTraces} built`
+          : 'standby'
+        : s.available
+          ? String(s.loadedTraces)
+          : 'not-sync'
+    const tasksStr = s.available ? String(s.uniqueTasks) : String(m.approxUniqueTasks)
     console.log(
-      `${m.id.padEnd(24)} ${catLabel.padEnd(17)} ${domLabel.padEnd(11)} ${syncedStr.padEnd(8)} ${c5Str.padEnd(5)} ${m.license.padEnd(12)} ${m.name}`,
+      `${m.id.padEnd(26)} ${m.tier.padEnd(9)} ${syncedStr.padEnd(8)} ${tasksStr.padEnd(7)} ${m.license.padEnd(14)} ${m.name}`,
     )
   }
-  console.log(`\nTotal registered datasets: ${DATASET_REGISTRY.length} | Loaded scenarios ready now: ${catalog.scenarios.length}`)
-  console.log(`Run "mock-llm sync --datasets=convfinqa,scicode,bigcodebench,design2code" to download & C5-verify any subset.\n`)
+  console.log(`\nTotal registered datasets: ${TRACE_DATASET_REGISTRY.length} | Loaded traces ready now: ${catalog.traces.length}`)
+  console.log(`Run "mock-llm sync --tier=mit" (539 MIT traces) or "mock-llm sync --tier=full" (up to 12,919 traces).\n`)
 }
 
 async function cmdSync(argv: readonly string[]): Promise<void> {
-  const fs = await import('node:fs')
   const candidates = [
-    path.resolve(__dirname, '../scripts/sync_datasets.py'),
-    path.resolve(__dirname, '../../scripts/sync_datasets.py'),
-    path.resolve(process.cwd(), 'scripts/sync_datasets.py'),
+    path.resolve(__dirname, '../scripts/sync_dsh_traces.py'),
+    path.resolve(__dirname, '../../scripts/sync_dsh_traces.py'),
+    path.resolve(process.cwd(), 'scripts/sync_dsh_traces.py'),
   ]
   const resolved = candidates.find((p) => fs.existsSync(p))
   if (!resolved) {
-    throw new Error(`Could not locate scripts/sync_datasets.py (searched: ${candidates.join(', ')})`)
+    throw new Error(`Could not locate scripts/sync_dsh_traces.py (searched: ${candidates.join(', ')})`)
   }
   await new Promise<void>((resolve, reject) => {
     const child = spawn('python3', [resolved, ...argv], { stdio: 'inherit' })
     child.on('error', reject)
     child.on('close', (code) => {
       if (code === 0) resolve()
-      else reject(new Error(`sync_datasets.py exited with code ${code}`))
+      else reject(new Error(`sync_dsh_traces.py exited with code ${code}`))
     })
   })
 }
@@ -214,20 +206,38 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
   const profile: ProfileId = rawProfile ? validateProfile(rawProfile) : 'balanced'
 
   const rawDatasets = flagStr(flags, 'datasets', 'MOCK_LLM_DATASETS')
-  const datasets: DatasetId[] | undefined = rawDatasets ? parseDatasetList(rawDatasets) : undefined
+  const datasets: TraceDatasetId[] | undefined = rawDatasets ? parseDatasetList(rawDatasets) : undefined
 
   const rawCategories = flagStr(flags, 'categories', 'MOCK_LLM_CATEGORIES')
-  const categories: CategoryId[] | undefined = rawCategories ? parseCategoryList(rawCategories) : undefined
+  const categories: ScenarioCategoryId[] | undefined = rawCategories ? parseCategoryList(rawCategories) : undefined
 
   const rawWeights = flagStr(flags, 'weights', 'MOCK_LLM_WEIGHTS')
   const categoryWeights = rawWeights ? parseCategoryWeights(rawWeights) : undefined
+
+  const maxSessions = parseNumberFlag(flags, 'max-sessions', 'MOCK_LLM_MAX_SESSIONS', 10_000, {
+    min: 16,
+    max: 1_000_000,
+    integer: true,
+  })
+  const ttlMs = parseNumberFlag(flags, 'session-ttl-ms', 'MOCK_LLM_SESSION_TTL_MS', 30 * 60_000, {
+    min: 1_000,
+    max: 86_400_000,
+    integer: true,
+  })
+  const maxJobWaitPolls = parseNumberFlag(flags, 'max-job-wait-polls', 'MOCK_LLM_MAX_JOB_WAIT_POLLS', 8, {
+    min: 1,
+    max: 100,
+    integer: true,
+  })
 
   const cassettePath = flagStr(flags, 'cassette', 'MOCK_LLM_CASSETTE')
   const recordUpstreamUrl = flagStr(flags, 'record-upstream', 'MOCK_LLM_RECORD_UPSTREAM')
   if (recordUpstreamUrl) {
     const parsedUrl = new URL(recordUpstreamUrl)
     if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error(`Invalid "--record-upstream" protocol "${parsedUrl.protocol}": only http: and https: are supported`)
+      throw new Error(
+        `Invalid "--record-upstream" protocol "${parsedUrl.protocol}": only http: and https: are supported`,
+      )
     }
   }
   const recordKeyEnv = flagStr(flags, 'record-api-key-env', 'MOCK_LLM_RECORD_API_KEY_ENV')
@@ -244,7 +254,10 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
 
   const rate429 = parseNumberFlag(flags, 'fault-429', 'MOCK_LLM_FAULT_429', 0, { min: 0, max: 1 })
   const rate503 = parseNumberFlag(flags, 'fault-503', 'MOCK_LLM_FAULT_503', 0, { min: 0, max: 1 })
-  const rateMidstreamAbort = parseNumberFlag(flags, 'fault-midstream', 'MOCK_LLM_FAULT_MIDSTREAM', 0, { min: 0, max: 1 })
+  const rateMidstreamAbort = parseNumberFlag(flags, 'fault-midstream', 'MOCK_LLM_FAULT_MIDSTREAM', 0, {
+    min: 0,
+    max: 1,
+  })
   if (rate429 + rate503 > 1) {
     throw new Error(`Invalid fault probabilities: --fault-429 (${rate429}) + --fault-503 (${rate503}) exceeds 1.0`)
   }
@@ -303,18 +316,22 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       catalogDir,
       ...(flags['no-builtin-starter'] ? { includeBuiltinStarter: false } : {}),
     },
+    sessions: {
+      maxSessions,
+      ttlMs,
+      maxJobWaitPolls,
+      ...(flags['no-normalize-paths'] ? { normalizeContainerPaths: false } : {}),
+    },
     faults:
       rate429 > 0 || rate503 > 0 || rateMidstreamAbort > 0
         ? { rate429, rate503, rateMidstreamAbort }
         : undefined,
-    cassette: cassettePath
-      ? { cassettePath, recordUpstreamUrl, recordApiKey }
-      : undefined,
+    cassette: cassettePath ? { cassettePath, recordUpstreamUrl, recordApiKey } : undefined,
   })
 
   const activeDs = inst.catalog.datasetStatuses
-    .filter((d) => d.loadedScenarios > 0)
-    .map((d) => `${d.metadata.id}(${d.loadedScenarios})`)
+    .filter((d) => d.loadedTraces > 0)
+    .map((d) => `${d.metadata.id}(${d.loadedTraces})`)
     .join(', ')
 
   const reasoningDesc =
@@ -322,16 +339,16 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       ? `${effectiveReasoning.effortLabel} (${effectiveReasoning.minTokens}-${effectiveReasoning.maxTokens} tok)`
       : effectiveReasoning.effortLabel
   console.log(
-    `[mock-llm] listening on http://${inst.host}:${inst.port} ` +
-      `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, reasoning=${reasoningDesc}, scenarios=${inst.catalog.scenarios.length})`,
+    `[mock-llm v2] listening on http://${inst.host}:${inst.port} ` +
+      `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, reasoning=${reasoningDesc}, traces=${inst.catalog.traces.length}, maxSessions=${maxSessions})`,
   )
   console.log(
-    `[mock-llm] protocols: openai-chat (/v1/chat/completions), anthropic-messages (/v1/messages), openai-responses (/v1/responses), gemini (/v1beta/models/:model:streamGenerateContent)`,
+    `[mock-llm v2] protocols: openai-chat (/v1/chat/completions), anthropic-messages (/v1/messages), openai-responses (/v1/responses), gemini (/v1beta/models/:model:streamGenerateContent)`,
   )
-  console.log(`[mock-llm] loaded datasets: ${activeDs}`)
+  console.log(`[mock-llm v2] loaded datasets: ${activeDs}`)
   if (cassettePath) {
     console.log(
-      `[mock-llm] cassette=${cassettePath} (${recordUpstreamUrl ? `record+replay via ${redactUrlForLog(recordUpstreamUrl)}` : 'offline replay'})`,
+      `[mock-llm v2] cassette=${cassettePath} (${recordUpstreamUrl ? `record+replay via ${redactUrlForLog(recordUpstreamUrl)}` : 'offline replay'})`,
     )
   }
 

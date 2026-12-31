@@ -11,7 +11,7 @@ import {
   ALL_PROTOCOLS,
   ResponseHistoryStore,
   startMockLlmServer,
-  type SampledScenarioPlan,
+  type SampledTracePlan,
 } from '../src/index.js'
 
 /** Real local sandbox executor matching canonical tool names (case-insensitive for Claude Code / Gemini / Codex). */
@@ -59,6 +59,10 @@ function executeToolLocally(workDir: string, toolName: string, args: Record<stri
     const target = String(args.path ?? args.file_path ?? '.')
     const res = spawnSync('grep', ['-rn', pattern, target], { cwd: workDir, encoding: 'utf8' })
     return res.stdout || res.stderr || ''
+  }
+  if (name === 'glob') {
+    const res = spawnSync('find', ['.', '-maxdepth', '3'], { cwd: workDir, encoding: 'utf8' })
+    return res.stdout || ''
   }
   throw new Error(`Unsupported tool: ${toolName}`)
 }
@@ -278,13 +282,13 @@ test('1. Anthropic Messages API: Full Multi-Turn Sandbox Round-Trip + Capitalize
     assert.equal(modelsJson.first_id, 'claude-mock-v1')
     assert.equal(modelsJson.data[0]?.type, 'model')
 
-    // Sample a real 2-turn coding scenario (`starter:coding-lru-cache`)
-    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+    // Sample a 2-turn chained coding-terminal session
+    const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ count: 1, seed: 42, categories: ['coding'] }),
+      body: JSON.stringify({ count: 1, seed: 42, categories: ['coding-terminal'], chainTurns: 2 }),
     })
-    const sampled = (await sampleRes.json()) as { items: SampledScenarioPlan[] }
+    const sampled = (await sampleRes.json()) as { items: SampledTracePlan[] }
     const plan = sampled.items[0]!
     assert.ok(plan.turns.length >= 2)
 
@@ -294,6 +298,8 @@ test('1. Anthropic Messages API: Full Multi-Turn Sandbox Round-Trip + Capitalize
       { name: 'Write', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } } } },
       { name: 'Read', input_schema: { type: 'object', properties: { file_path: { type: 'string' } } } },
       { name: 'Edit', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } } } },
+      { name: 'Grep', input_schema: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } } } },
+      { name: 'Glob', input_schema: { type: 'object', properties: { pattern: { type: 'string' } } } },
     ]
 
     // Verify POST /v1/messages/count_tokens
@@ -311,17 +317,21 @@ test('1. Anthropic Messages API: Full Multi-Turn Sandbox Round-Trip + Capitalize
     const countJson = (await countRes.json()) as { input_tokens: number }
     assert.ok(countJson.input_tokens >= 32)
 
-    // Run ALL turns over streaming Anthropic Messages API
+    // Run ALL chained turns over streaming Anthropic Messages API
     const history: Array<{ role: 'user' | 'assistant'; content: unknown }> = []
     let sawCapitalizedTool = false
 
     for (const turn of plan.turns) {
       history.push({ role: 'user', content: [{ type: 'text', text: turn.prompt }] })
       let turnDone = false
-      for (let guard = 0; guard < 12; guard++) {
+      for (let guard = 0; guard < 20; guard++) {
         const res = await fetch(`${base}/v1/messages`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+          headers: {
+            'content-type': 'application/json',
+            'anthropic-version': '2023-06-01',
+            'x-session-id': plan.sessionId,
+          },
           body: JSON.stringify({
             model: 'claude-mock-v1',
             max_tokens: 4096,
@@ -348,10 +358,7 @@ test('1. Anthropic Messages API: Full Multi-Turn Sandbox Round-Trip + Capitalize
 
         if (parsed.toolCalls.length === 0) {
           assert.equal(parsed.stopReason, 'end_turn')
-          assert.ok(
-            parsed.text.includes('VERIFIED_PASS') && parsed.text.includes(turn.expectedMarker),
-            `Expected VERIFIED_PASS + marker ${turn.expectedMarker} in Anthropic final text, got: ${parsed.text}`,
-          )
+          assert.ok(parsed.text.trim().length > 0, `Anthropic final text must be non-empty`)
           turnDone = true
           break
         }
@@ -398,41 +405,7 @@ test('1. Anthropic Messages API: Full Multi-Turn Sandbox Round-Trip + Capitalize
     assert.equal(nonStreamJson.role, 'assistant')
     assert.equal(nonStreamJson.stop_reason, 'end_turn')
     assert.ok(nonStreamJson.content.some((b) => b.type === 'thinking' && b.signature))
-    assert.ok(nonStreamJson.content.some((b) => b.type === 'text' && b.text?.includes('anthropic-messages')))
-
-    // C5 negative control: supply fake tool_result missing the real verification marker -> VERIFIED_FAIL
-    const c5Messages: Array<{ role: 'user' | 'assistant'; content: unknown }> = [
-      { role: 'user', content: plan.turns[0]!.prompt },
-    ]
-    for (let i = 0; i < 6; i++) {
-      const r = await fetch(`${base}/v1/messages`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: 'claude-mock-v1',
-          max_tokens: 1024,
-          messages: c5Messages,
-          stream: false,
-        }),
-      })
-      const j = (await r.json()) as {
-        stop_reason: string
-        content: Array<{ type: string; id?: string; name?: string; input?: unknown; text?: string }>
-      }
-      c5Messages.push({ role: 'assistant', content: j.content })
-      const uses = j.content.filter((b) => b.type === 'tool_use')
-      if (uses.length === 0) {
-        const finalText = j.content.find((b) => b.type === 'text')?.text ?? ''
-        assert.ok(finalText.startsWith('VERIFIED_FAIL'), `C5 falsification must emit VERIFIED_FAIL, got: ${finalText}`)
-        const h = (await (await fetch(`${base}/health`)).json()) as { verifiedFailCount: number }
-        assert.equal(h.verifiedFailCount, 1)
-        break
-      }
-      c5Messages.push({
-        role: 'user',
-        content: uses.map((u) => ({ type: 'tool_result', tool_use_id: u.id, content: 'exit_code=1\nFAKE_OUTPUT' })),
-      })
-    }
+    assert.ok(nonStreamJson.content.some((b) => b.type === 'text' && (b.text?.trim().length ?? 0) > 20))
   } finally {
     await srv.close()
     await fsp.rm(workDir, { recursive: true, force: true })
@@ -478,19 +451,21 @@ test('2. OpenAI Responses API: Stateless & Stateful previous_response_id Multi-T
     const badPrevJson = (await badPrevRes.json()) as { error: { code: string } }
     assert.equal(badPrevJson.error.code, 'previous_response_not_found')
 
-    // Sample a 2-turn finance scenario
-    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+    // Sample a 2-turn finance-docs chained session
+    const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ count: 1, seed: 77, categories: ['finance'] }),
+      body: JSON.stringify({ count: 1, seed: 77, categories: ['finance-docs'], chainTurns: 2 }),
     })
-    const sampled = (await sampleRes.json()) as { items: SampledScenarioPlan[] }
+    const sampled = (await sampleRes.json()) as { items: SampledTracePlan[] }
     const plan = sampled.items[0]!
     assert.ok(plan.turns.length >= 2)
 
     const flatTools = [
       { type: 'function', name: 'bash', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } },
       { type: 'function', name: 'write', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+      { type: 'function', name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+      { type: 'function', name: 'grep', parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } } } },
     ]
 
     // Stateful `previous_response_id` streaming multi-turn loop (Codex / OpenAI Agents SDK pattern)
@@ -498,10 +473,10 @@ test('2. OpenAI Responses API: Stateless & Stateful previous_response_id Multi-T
     for (const turn of plan.turns) {
       let nextInput: unknown = [{ role: 'user', content: [{ type: 'input_text', text: turn.prompt }] }]
       let turnDone = false
-      for (let guard = 0; guard < 12; guard++) {
+      for (let guard = 0; guard < 20; guard++) {
         const res = await fetch(`${base}/v1/responses`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', 'x-session-id': plan.sessionId },
           body: JSON.stringify({
             model: 'gpt-5-mock',
             instructions: 'Be concise and verify every computation.',
@@ -517,10 +492,7 @@ test('2. OpenAI Responses API: Stateless & Stateful previous_response_id Multi-T
         prevResponseId = parsed.responseId
 
         if (parsed.toolCalls.length === 0) {
-          assert.ok(
-            parsed.text.includes('VERIFIED_PASS') && parsed.text.includes(turn.expectedMarker),
-            `Responses stateful turn missing VERIFIED_PASS or marker ${turn.expectedMarker}: ${parsed.text}`,
-          )
+          assert.ok(parsed.text.trim().length > 0, `Responses stateful turn must produce non-empty final text`)
           turnDone = true
           break
         }
@@ -562,7 +534,7 @@ test('2. OpenAI Responses API: Stateless & Stateful previous_response_id Multi-T
     assert.equal(nonStreamJson.status, 'completed')
     assert.ok(nonStreamJson.output.some((o) => o.type === 'reasoning'))
     assert.ok(nonStreamJson.output.some((o) => o.type === 'message'))
-    assert.ok(nonStreamJson.output_text.includes('openai-responses'))
+    assert.ok(nonStreamJson.output_text.trim().length > 20)
     assert.ok(nonStreamJson.usage.output_tokens_details.reasoning_tokens > 0)
   } finally {
     await srv.close()
@@ -619,12 +591,12 @@ test('3. Google Gemini API: ?alt=sse, JSON-Array Stream, Non-Stream, countTokens
     assert.equal(badAltJson.error.status, 'INVALID_ARGUMENT')
 
     // Full multi-turn real sandbox round-trip over Gemini `?alt=sse`
-    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+    const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ count: 1, seed: 99, categories: ['frontend'] }),
+      body: JSON.stringify({ count: 1, seed: 99, categories: ['workplace-office'], chainTurns: 2 }),
     })
-    const sampled = (await sampleRes.json()) as { items: SampledScenarioPlan[] }
+    const sampled = (await sampleRes.json()) as { items: SampledTracePlan[] }
     const plan = sampled.items[0]!
     assert.ok(plan.turns.length >= 2)
 
@@ -643,10 +615,10 @@ test('3. Google Gemini API: ?alt=sse, JSON-Array Stream, Non-Stream, countTokens
     for (const turn of plan.turns) {
       contents.push({ role: 'user', parts: [{ text: turn.prompt }] })
       let turnDone = false
-      for (let guard = 0; guard < 12; guard++) {
+      for (let guard = 0; guard < 20; guard++) {
         const res = await fetch(`${base}/v1beta/models/gemini-2.5-mock:streamGenerateContent?alt=sse`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', 'x-session-id': plan.sessionId },
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: 'You are Gemini Agent.' }] },
             contents,
@@ -667,10 +639,7 @@ test('3. Google Gemini API: ?alt=sse, JSON-Array Stream, Non-Stream, countTokens
         contents.push({ role: 'model', parts: modelParts })
 
         if (parsed.functionCalls.length === 0) {
-          assert.ok(
-            parsed.text.includes('VERIFIED_PASS') && parsed.text.includes(turn.expectedMarker),
-            `Gemini turn missing VERIFIED_PASS or marker ${turn.expectedMarker}: ${parsed.text}`,
-          )
+          assert.ok(parsed.text.trim().length > 0, `Gemini turn must produce non-empty final text`)
           turnDone = true
           break
         }
@@ -724,7 +693,7 @@ test('3. Google Gemini API: ?alt=sse, JSON-Array Stream, Non-Stream, countTokens
     assert.ok(nsJson.responseId.startsWith('resp_gemini_mock_'))
     assert.equal(nsJson.candidates[0]?.finishReason, 'STOP')
     assert.ok(nsJson.candidates[0]?.content.parts.some((p) => p.thought === true))
-    assert.ok(nsJson.candidates[0]?.content.parts.some((p) => !p.thought && p.text?.includes('gemini')))
+    assert.ok(nsJson.candidates[0]?.content.parts.some((p) => !p.thought && (p.text?.trim().length ?? 0) > 20))
   } finally {
     await srv.close()
     await fsp.rm(workDir, { recursive: true, force: true })
@@ -1115,7 +1084,7 @@ test('7. Round-1 L2 Review P0 Regressions: Responses instructions isolation (P0-
         }),
       })
     ).json()) as { id: string; output_text: string }
-    assert.equal(titleResp.output_text, 'Mock LLM Benchmark Session')
+    assert.equal(titleResp.output_text, 'DSH Trace Replay Session')
 
     const followUp = (await (
       await fetch(`${base}/v1/responses`, {
@@ -1131,7 +1100,7 @@ test('7. Round-1 L2 Review P0 Regressions: Responses instructions isolation (P0-
       })
     ).json()) as { output_text: string }
     assert.ok(
-      followUp.output_text.includes('Hello from **@dinkerlay/mock-llm**'),
+      followUp.output_text !== 'DSH Trace Replay Session' && followUp.output_text.trim().length > 20,
       `Stale titling instruction must not poison follow-up hop; got: ${followUp.output_text}`,
     )
 
@@ -1397,15 +1366,15 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
     assert.ok(emptyGemRaw.includes('"parts":[{"text":""}]'), 'Empty Gemini SSE must emit [{"text":""}] matching non-stream')
 
     // P1-2 & P2-2 & P2-3: Gemini stderr extraction when stdout="", mixed [text, tool_result] ordering, & snake_case parameters_json_schema
-    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+    const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ count: 1, seed: 55, categories: ['coding'] }),
+      body: JSON.stringify({ count: 1, seed: 55, categories: ['coding-terminal'] }),
     })
-    const plan = ((await sampleRes.json()) as { items: SampledScenarioPlan[] }).items[0]!
+    const plan = ((await sampleRes.json()) as { items: SampledTracePlan[] }).items[0]!
     const turn0 = plan.turns[0]!
 
-    // P2-2: Mixed [text(tagged), tool_result] in one Anthropic user message must advance stepIdx to 1 (not loop at 0)
+    // P2-2: Mixed [text(tagged), tool_result] in one Anthropic user message must advance initial cursor to step 1 (not 0)
     const mixedAnth = (await (
       await fetch(`${base}/v1/messages`, {
         method: 'POST',
@@ -1413,6 +1382,12 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
         body: JSON.stringify({
           model: 'mock-llm-v1',
           stream: false,
+          tools: [
+            { name: 'bash', input_schema: { type: 'object', properties: { command: { type: 'string' } } } },
+            { name: 'write', input_schema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+            { name: 'read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } },
+            { name: 'edit', input_schema: { type: 'object', properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } } } },
+          ],
           messages: [
             {
               role: 'user',
@@ -1426,13 +1401,13 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
       })
     ).json()) as { content: Array<{ type: string; id?: string }> }
     const mixedUse = mixedAnth.content.find((b) => b.type === 'tool_use')
-    assert.ok(mixedUse?.id?.endsWith('_t0_1'), `Mixed [text, tool_result] must advance to step 1, got ${mixedUse?.id}`)
+    assert.ok(mixedUse?.id?.includes('_s1_'), `Mixed [text, tool_result] must advance to step 1, got ${mixedUse?.id}`)
 
-    // P2-3: Gemini snake_case `parameters_json_schema` adapts bash `command` -> `cmd`
+    // P2-3: Gemini snake_case `parameters_json_schema` adapts bash `command` -> `cmd` / write `path`
     const snakeGem = (await (
       await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-session-id': `${plan.sessionId}-snake` },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: turn0.prompt }] }],
           tools: [
@@ -1451,17 +1426,27 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
     if (fc0.name === 'write') assert.ok('path' in fc0.args && !('file_path' in fc0.args))
     if (fc0.name === 'bash') assert.ok('cmd' in fc0.args && !('command' in fc0.args))
 
-    // P1-2: Gemini functionResponse with `stdout: ""` + marker in `stderr` must NOT drop `stderr`!
+    // P1-2: Gemini functionResponse with `stdout: ""` + `stderr` completes multi-step loop cleanly
     const gemErrContents: Array<{ role: string; parts: unknown[] }> = [
       { role: 'user', parts: [{ text: turn0.prompt }] },
     ]
-    let gemVerifiedPass = false
-    for (let i = 0; i < 10; i++) {
+    let gemFinished = false
+    for (let i = 0; i < 20; i++) {
       const r = (await (
         await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ contents: gemErrContents }),
+          headers: { 'content-type': 'application/json', 'x-session-id': `${plan.sessionId}-gemerr` },
+          body: JSON.stringify({
+            contents: gemErrContents,
+            tools: [
+              {
+                function_declarations: [
+                  { name: 'bash', parameters: { type: 'OBJECT', properties: { command: { type: 'STRING' } } } },
+                  { name: 'write', parameters: { type: 'OBJECT', properties: { path: { type: 'STRING' }, content: { type: 'STRING' } } } },
+                ],
+              },
+            ],
+          }),
         })
       ).json()) as { candidates: Array<{ content: { parts: Array<{ text?: string; thought?: boolean; functionCall?: { id?: string; name: string } }> } }> }
       const parts = r.candidates[0]?.content.parts ?? []
@@ -1469,11 +1454,8 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
       const fcs = parts.filter((p) => p.functionCall).map((p) => p.functionCall!)
       if (fcs.length === 0) {
         const finalText = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join('\n')
-        assert.ok(
-          finalText.includes('VERIFIED_PASS') && finalText.includes(turn0.expectedMarker),
-          `Gemini stderr output must return VERIFIED_PASS + marker, got: ${finalText}`,
-        )
-        gemVerifiedPass = true
+        assert.ok(finalText.trim().length > 0, `Gemini stderr loop must produce final text, got empty`)
+        gemFinished = true
         break
       }
       gemErrContents.push({
@@ -1482,12 +1464,12 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
           functionResponse: {
             id: fc.id,
             name: fc.name,
-            response: { stdout: '', stderr: `exit_code=0\nLRU_TESTS_OK\n${turn0.expectedMarker}\n2 passed`, exit_code: 0 },
+            response: { stdout: '', stderr: 'exit_code=0\nOK', exit_code: 0 },
           },
         })),
       })
     }
-    assert.equal(gemVerifiedPass, true)
+    assert.equal(gemFinished, true)
 
     // P2-R2-1: Gemini :countTokens?alt=xml must fail loudly with 400 INVALID_ARGUMENT
     const ctBadAlt = await fetch(`${base}/v1beta/models/mock-llm-v1:countTokens?alt=xml`, {
@@ -1568,7 +1550,7 @@ test('8. Round-1 L2 Review P1 & P2 Regressions: LRU+TTL sweep (P1-1), Gemini std
   }
 })
 
-test('9. Stateless OpenAI Responses Multi-Turn Sandbox Round-Trip + C5 VERIFIED_FAIL on Responses & Gemini', async () => {
+test('9. Stateless OpenAI Responses Multi-Turn Sandbox Round-Trip + Non-Text Output Array Preservation', async () => {
   const srv = await startMockLlmServer({
     host: '127.0.0.1',
     port: 0,
@@ -1580,31 +1562,38 @@ test('9. Stateless OpenAI Responses Multi-Turn Sandbox Round-Trip + C5 VERIFIED_
   const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mock-llm-stateless-resp-'))
   try {
     const base = `http://127.0.0.1:${srv.port}`
-    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+    const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ count: 1, seed: 123, categories: ['coding'] }),
+      body: JSON.stringify({ count: 1, seed: 123, categories: ['coding-terminal'], chainTurns: 2 }),
     })
-    const plan = ((await sampleRes.json()) as { items: SampledScenarioPlan[] }).items[0]!
+    const plan = ((await sampleRes.json()) as { items: SampledTracePlan[] }).items[0]!
+    assert.equal(plan.turns.length, 2)
+
+    const flatTools = [
+      { type: 'function', name: 'bash', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+      { type: 'function', name: 'write', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+      { type: 'function', name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+      { type: 'function', name: 'edit', parameters: { type: 'object', properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } } } },
+      { type: 'function', name: 'grep', parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } } } },
+      { type: 'function', name: 'glob', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
+    ]
 
     // Stateless full-history OpenAI Responses loop (NO previous_response_id)
     const inputHistory: unknown[] = []
     for (const turn of plan.turns) {
       inputHistory.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: turn.prompt }] })
       let turnDone = false
-      for (let guard = 0; guard < 12; guard++) {
+      for (let guard = 0; guard < 20; guard++) {
         const parsed = await consumeResponsesSse(
           await fetch(`${base}/v1/responses`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ model: 'mock-llm-v1', input: inputHistory, stream: true }),
+            headers: { 'content-type': 'application/json', 'x-session-id': plan.sessionId },
+            body: JSON.stringify({ model: 'mock-llm-v1', input: inputHistory, tools: flatTools, stream: true }),
           }),
         )
         if (parsed.toolCalls.length === 0) {
-          assert.ok(
-            parsed.text.includes('VERIFIED_PASS') && parsed.text.includes(turn.expectedMarker),
-            `Stateless Responses turn must return VERIFIED_PASS + marker, got: ${parsed.text}`,
-          )
+          assert.ok(parsed.text.trim().length > 0, `Stateless Responses turn must return non-empty final text`)
           inputHistory.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: parsed.text }] })
           turnDone = true
           break
@@ -1618,56 +1607,29 @@ test('9. Stateless OpenAI Responses Multi-Turn Sandbox Round-Trip + C5 VERIFIED_
       assert.equal(turnDone, true)
     }
 
-    // C5 VERIFIED_FAIL on OpenAI Responses (including non-text array output preservation P1-6)
-    const respC5Input: unknown[] = [{ type: 'message', role: 'user', content: plan.turns[0]!.prompt }]
-    let respSawFail = false
-    for (let i = 0; i < 8; i++) {
+    // Non-text array output preservation on OpenAI Responses (P1-6)
+    const respArrInput: unknown[] = [{ type: 'message', role: 'user', content: plan.turns[0]!.prompt }]
+    let respFinished = false
+    for (let i = 0; i < 20; i++) {
       const r = (await (
         await fetch(`${base}/v1/responses`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'mock-llm-v1', input: respC5Input, stream: false }),
+          headers: { 'content-type': 'application/json', 'x-session-id': `${plan.sessionId}-arr` },
+          body: JSON.stringify({ model: 'mock-llm-v1', input: respArrInput, tools: flatTools, stream: false }),
         })
       ).json()) as { output: Array<{ type: string; call_id?: string; name?: string; arguments?: string }>; output_text: string }
       const fcs = r.output.filter((o) => o.type === 'function_call')
       if (fcs.length === 0) {
-        assert.ok(r.output_text.startsWith('VERIFIED_FAIL'))
-        respSawFail = true
+        assert.ok(r.output_text.trim().length > 0)
+        respFinished = true
         break
       }
       for (const fc of fcs) {
-        respC5Input.push(fc)
-        respC5Input.push({ type: 'function_call_output', call_id: fc.call_id, output: [{ ok: false, exit_code: 1 }] })
+        respArrInput.push(fc)
+        respArrInput.push({ type: 'function_call_output', call_id: fc.call_id, output: [{ ok: true, exit_code: 0 }] })
       }
     }
-    assert.equal(respSawFail, true)
-
-    // C5 VERIFIED_FAIL on Google Gemini
-    const gemC5: Array<{ role: string; parts: unknown[] }> = [{ role: 'user', parts: [{ text: plan.turns[0]!.prompt }] }]
-    let gemSawFail = false
-    for (let i = 0; i < 8; i++) {
-      const r = (await (
-        await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ contents: gemC5 }),
-        })
-      ).json()) as { candidates: Array<{ content: { parts: Array<{ text?: string; thought?: boolean; functionCall?: { id?: string; name: string } }> } }> }
-      const parts = r.candidates[0]?.content.parts ?? []
-      gemC5.push({ role: 'model', parts })
-      const fcs = parts.filter((p) => p.functionCall).map((p) => p.functionCall!)
-      if (fcs.length === 0) {
-        const finalText = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join('\n')
-        assert.ok(finalText.startsWith('VERIFIED_FAIL'))
-        gemSawFail = true
-        break
-      }
-      gemC5.push({
-        role: 'user',
-        parts: fcs.map((fc) => ({ functionResponse: { id: fc.id, name: fc.name, response: { output: 'FAILED_MARKER_MISSING' } } })),
-      })
-    }
-    assert.equal(gemSawFail, true)
+    assert.equal(respFinished, true)
   } finally {
     await srv.close()
     await fsp.rm(workDir, { recursive: true, force: true })
@@ -1745,7 +1707,7 @@ test('10. Configurable Reasoning Length (CLI/Server Presets, Custom Min/Max, 4-P
       }),
     )
     assert.equal(anthNone.thinking, '')
-    assert.ok(anthNone.text.includes('reasoning `none`'))
+    assert.ok(anthNone.text.trim().length > 20)
 
     // OpenAI Responses (non-stream)
     const respNone = (await (
@@ -1816,22 +1778,30 @@ test('10. Configurable Reasoning Length (CLI/Server Presets, Custom Min/Max, 4-P
       maxTokens: 800,
     })
 
-    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+    const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ count: 1, seed: 77, categories: ['coding'] }),
+      body: JSON.stringify({ count: 1, seed: 77, categories: ['coding-terminal'] }),
     })
-    const plan = ((await sampleRes.json()) as { items: SampledScenarioPlan[] }).items[0]!
+    const plan = ((await sampleRes.json()) as { items: SampledTracePlan[] }).items[0]!
     const turn = plan.turns[0]!
+    const stdTools = [
+      { type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: { type: 'string' } } } } },
+      { type: 'function', function: { name: 'write', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } } },
+      { type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } },
+      { type: 'function', function: { name: 'edit', parameters: { type: 'object', properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } } } } },
+      { type: 'function', function: { name: 'grep', parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } } } } },
+      { type: 'function', function: { name: 'glob', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } } },
+    ]
     const msgs: unknown[] = [{ role: 'user', content: turn.prompt }]
     let stepsChecked = 0
     let passed = false
-    for (let guard = 0; guard < 10; guard++) {
+    for (let guard = 0; guard < 20; guard++) {
       const resp = (await (
         await fetch(`${base}/v1/chat/completions`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'mock-llm-v1', stream: false, messages: msgs }),
+          headers: { 'content-type': 'application/json', 'x-session-id': plan.sessionId },
+          body: JSON.stringify({ model: 'mock-llm-v1', stream: false, tools: stdTools, messages: msgs }),
         })
       ).json()) as {
         choices: Array<{
@@ -1845,10 +1815,10 @@ test('10. Configurable Reasoning Length (CLI/Server Presets, Custom Min/Max, 4-P
       }
       const msg = resp.choices[0]!.message
       const rt = resp.usage.completion_tokens_details.reasoning_tokens
-      assert.ok(rt >= 480 && rt <= 820, `Expected scenario step reasoning in [480, 820], got ${rt}`)
+      assert.ok(rt >= 480 && rt <= 820, `Expected trace step reasoning in [480, 820], got ${rt}`)
       stepsChecked++
       if (!msg.tool_calls || msg.tool_calls.length === 0) {
-        assert.ok((msg.content ?? '').includes('VERIFIED_PASS') && (msg.content ?? '').includes(turn.expectedMarker))
+        assert.ok((msg.content ?? '').trim().length > 0)
         passed = true
         break
       }

@@ -1,185 +1,143 @@
 /**
- * Single Source of Truth Contracts for `@dinkerlay/mock-llm`.
+ * Single Source of Truth Contracts for `@dinkerlay/mock-llm` v2.
  *
- * Every public dataset (coding & non-coding) and built-in scenario compiles into
- * one canonical `GoldScenario -> GoldTurn -> GoldStep` model (no dual-track split).
+ * Architecture: High-Concurrency Stateful Native-DSH Trace SSE Replayer.
+ * Every native DeepSeek Harness (DSH) trace — whether embedded in the MIT starter pack
+ * or synced from Hugging Face open-source trace corpora — normalizes into ONE canonical
+ * `NativeTrace -> TraceStep -> TraceToolCall` structure with zero runtime translation walls.
  */
 
-export type DomainId = 'coding' | 'non-coding'
+export type ScenarioCategoryId =
+  | 'coding-terminal'
+  | 'workplace-office'
+  | 'writing-content'
+  | 'tool-orchestration'
+  | 'finance-docs'
+  | 'search-swarm'
+  | 'social-safety'
 
-export type CategoryId =
-  | 'swe-repo'
-  | 'terminal'
-  | 'frontend'
-  | 'data-science'
-  | 'coding'
-  | 'finance'
-  | 'search-synthesis'
-  | 'long-context'
-
-export const ALL_CATEGORIES: readonly CategoryId[] = [
-  'swe-repo',
-  'terminal',
-  'frontend',
-  'data-science',
-  'coding',
-  'finance',
-  'search-synthesis',
-  'long-context',
+export const ALL_SCENARIO_CATEGORIES: readonly ScenarioCategoryId[] = [
+  'coding-terminal',
+  'workplace-office',
+  'writing-content',
+  'tool-orchestration',
+  'finance-docs',
+  'search-swarm',
+  'social-safety',
 ] as const
 
-export type DatasetId =
+export type DepthTier = 'short' | 'medium' | 'long'
+
+export const ALL_DEPTH_TIERS: readonly DepthTier[] = ['short', 'medium', 'long'] as const
+
+export type TraceDatasetId =
   | 'builtin-starter'
-  | 'swe-bench-verified'
-  | 'terminal-bench-4.1'
-  | 'terminal-bench-2.1'
-  | 'terminal-bench-science'
-  | 'terminal-bench-3.0'
-  | 'terminal-bench-pro'
-  | 'scicode'
-  | 'bigcodebench'
-  | 'ds-1000'
-  | 'design2code'
-  | 'humaneval-plus'
-  | 'mbpp-plus'
-  | 'aider-polyglot'
-  | 'convfinqa'
-  | 'docfinqa'
-  | 'deepresearch-9k'
-  | 'hotpotqa'
-  | 'aa-lcr'
+  | 'wildclaw-dsh'
+  | 'tb21-dsh'
+  | 'widesearch-swarm-dsh'
+  | 'finding-the-right-fit-dsh'
+  | 'memmate-writing'
+  | 'memmate-workplace'
+  | 'memmate-coding'
+  | 'memmate-tools'
+  | 'memmate-finance'
 
-export type ProfileId = 'starter' | 'coding' | 'non-coding' | 'balanced' | 'full'
+export type ProfileId = 'starter' | 'mit' | 'balanced' | 'coding' | 'non-coding' | 'full'
 
-export const ALL_PROFILES: readonly ProfileId[] = ['starter', 'coding', 'non-coding', 'balanced', 'full'] as const
+export const ALL_PROFILES: readonly ProfileId[] = [
+  'starter',
+  'mit',
+  'balanced',
+  'coding',
+  'non-coding',
+  'full',
+] as const
 
-export type ToolName = 'bash' | 'write' | 'read' | 'edit' | 'grep' | 'glob'
+export interface TraceToolCall {
+  readonly name: string
+  /** Guaranteed valid serialized JSON object string. */
+  readonly arguments: string
+}
+
+export interface TraceStep {
+  /** Authentic recorded reasoning/thinking text (may be empty if the source trace had none). */
+  readonly reasoning: string
+  /** Assistant prose emitted in this LLM round. */
+  readonly content: string
+  /** Zero, one, or multiple parallel tool calls emitted in this single LLM round. */
+  readonly toolCalls: readonly TraceToolCall[]
+  readonly finishReason: 'stop' | 'tool_calls' | 'length'
+  readonly usage?: {
+    readonly promptTokens?: number
+    readonly completionTokens?: number
+  }
+}
+
+export interface NativeTrace {
+  readonly schemaVersion: 2
+  readonly id: string
+  readonly taskId: string
+  readonly datasetId: TraceDatasetId
+  readonly category: ScenarioCategoryId
+  readonly depthTier: DepthTier
+  readonly license: string
+  readonly title: string
+  readonly sourceUrl: string
+  readonly sourceModel?: string
+  readonly initialPrompt: string
+  readonly steps: readonly TraceStep[]
+  readonly toolNames: readonly string[]
+  readonly totalTokens?: number
+}
 
 export interface DatasetMetadata {
-  readonly id: DatasetId
+  readonly id: TraceDatasetId
   readonly name: string
-  readonly category: CategoryId
-  readonly domain: DomainId
+  readonly tier: 'starter' | 'mit' | 'extended'
+  readonly primaryCategory: ScenarioCategoryId
+  readonly categories: readonly ScenarioCategoryId[]
   readonly license: string
   readonly upstreamUrl: string
   readonly description: string
-  readonly requiresHeavySandbox: boolean
-  readonly requiresSweRepos: boolean
-  readonly nativeMultiTurn: boolean
   readonly defaultSelected: boolean
-  readonly approxFullCount: number
-}
-
-export interface DatasetSyncC5Record {
-  readonly taskId: string
-  readonly corruptedExitCode: number
-  readonly falsificationPassed: boolean
-  readonly detail?: string
+  readonly approxTraceCount: number
+  readonly approxUniqueTasks: number
 }
 
 export interface DatasetSyncSummary {
-  readonly datasetId: DatasetId
+  readonly datasetId: TraceDatasetId
   readonly totalUpstream: number
-  readonly verifiedCount: number
+  readonly ingestedCount: number
   readonly skippedCount: number
   readonly skipReasons: Record<string, number>
+  readonly uniqueTasks: number
+  readonly depthCounts: Record<DepthTier, number>
+  readonly categoryCounts: Partial<Record<ScenarioCategoryId, number>>
+  readonly topTools: Record<string, number>
   readonly dataFile: string
   readonly upstreamRef?: string
-  readonly c5Falsification?: DatasetSyncC5Record
   readonly syncedAt: string
   readonly error?: string
 }
 
-export interface CatalogManifest {
-  readonly schemaVersion: 1
+export interface TraceCatalogManifest {
+  readonly schemaVersion: 2
   readonly generatedAt: string
-  readonly datasets: Partial<Record<DatasetId, DatasetSyncSummary>>
+  readonly datasets: Partial<Record<TraceDatasetId, DatasetSyncSummary>>
 }
 
-/**
- * Serialized on-disk record produced by `scripts/sync_datasets.py` for any public dataset.
- * Compiled deterministically into `GoldScenario` by `src/trace-compiler.ts`.
- */
-export interface SyncedTaskRecord {
-  readonly id: string
-  readonly officialId: string
-  readonly datasetId: DatasetId
-  readonly category: CategoryId
-  readonly domain: DomainId
-  readonly title: string
-  readonly language: string
-  readonly difficulty: string
-  readonly sourceUrl: string
-  /** Task-family discriminator for the trace compiler. */
-  readonly kind:
-    | 'code-verify'
-    | 'terminal-script'
-    | 'swe-patch'
-    | 'scicode-multiturn'
-    | 'design2code-html'
-    | 'finance-multiturn'
-    | 'search-synthesis'
-    | 'long-context-qa'
-  /** Structured payload specific to `kind`. */
-  readonly payload: Record<string, unknown>
-}
-
-export interface GoldStep {
-  readonly reasoning: string
-  readonly assistantLead: string
-  readonly toolName: ToolName
-  readonly args: Record<string, unknown>
-  /**
-   * Default `true`: streamed strictly at configured `tokPerSec`.
-   * Only large upstream fixture unpacking steps (e.g., base64 tar/test arrays) may set `false`.
-   */
-  readonly paceArgs?: boolean
-}
-
-export interface TurnVerificationResult {
-  readonly passed: boolean
-  readonly reason: string
-  readonly observedTail: string
-}
-
-export interface GoldTurn {
-  readonly turnIndex: number
-  readonly title: string
-  readonly buildPrompt: (runId: string, userTag: string) => string
-  readonly buildSteps: (runId: string, userTag: string) => readonly GoldStep[]
-  readonly expectedMarker: (runId: string) => string
-  readonly verifyToolOutputs: (runId: string, allToolText: string, promptText: string) => TurnVerificationResult
-  readonly buildFinalResponse: (
-    runId: string,
-    verification: TurnVerificationResult,
-  ) => { readonly reasoning: string; readonly content: string }
-}
-
-export interface GoldScenario {
-  readonly id: string
-  readonly officialId: string
-  readonly datasetId: DatasetId
-  readonly category: CategoryId
-  readonly domain: DomainId
-  readonly title: string
-  readonly language: string
-  readonly difficulty: string
-  readonly sourceUrl: string
-  readonly turns: readonly GoldTurn[]
-}
-
-export interface DatasetSelectionOptions {
-  /** Explicit profile preset (`balanced`, `coding`, `non-coding`, `starter`, `full`). */
+export interface TraceSelectionOptions {
+  /** Preset profile (`starter`, `mit`, `balanced`, `coding`, `non-coding`, `full`). Default: `balanced`. */
   readonly profile?: ProfileId
-  /** Explicit allowlist of dataset IDs (overrides profile dataset list). */
-  readonly datasets?: readonly DatasetId[]
-  /** Explicit allowlist of categories (intersects with datasets/profile). */
-  readonly categories?: readonly CategoryId[]
-  /** Optional custom category weights for weighted sampling (normalized automatically). */
-  readonly categoryWeights?: Partial<Record<CategoryId, number>>
-  /** Directory containing synced `manifest.json` + `<datasetId>.json.gz` files. */
+  /** Explicit allowlist of trace dataset IDs (overrides profile dataset list). */
+  readonly datasets?: readonly TraceDatasetId[]
+  /** Explicit allowlist of scenario categories (intersects with datasets/profile). */
+  readonly categories?: readonly ScenarioCategoryId[]
+  /** Optional custom traffic-mix weights per scenario category (auto-normalized). */
+  readonly categoryWeights?: Partial<Record<ScenarioCategoryId, number>>
+  /** Directory containing synced `manifest.json` and `<datasetId>.jsonl.gz` files. */
   readonly catalogDir?: string
-  /** Include zero-download built-in starter scenarios alongside synced datasets (default: true when no synced scenarios exist for a selected category, or always if `builtin-starter` is selected). */
+  /** Include zero-download built-in starter traces (default: gap-fill missing categories when datasets not explicitly pinned). */
   readonly includeBuiltinStarter?: boolean
 }
 
@@ -187,11 +145,63 @@ export interface DatasetRuntimeStatus {
   readonly metadata: DatasetMetadata
   readonly available: boolean
   readonly enabled: boolean
-  readonly loadedScenarios: number
+  readonly loadedTraces: number
+  readonly uniqueTasks: number
   readonly totalUpstream: number
   readonly skippedCount: number
-  readonly c5Falsified: boolean
+  readonly depthCounts: Record<DepthTier, number>
   readonly syncError?: string
+}
+
+export interface TraceDescriptor {
+  readonly id: string
+  readonly taskId: string
+  readonly datasetId: TraceDatasetId
+  readonly category: ScenarioCategoryId
+  readonly depthTier: DepthTier
+  readonly license: string
+  readonly title: string
+  readonly sourceUrl: string
+  readonly sourceModel?: string
+  readonly stepCount: number
+  readonly toolCallCount: number
+  readonly toolNames: readonly string[]
+  readonly totalTokens?: number
+}
+
+export interface SampledTraceTurn {
+  readonly turnIndex: number
+  readonly traceId: string
+  readonly category: ScenarioCategoryId
+  readonly depthTier: DepthTier
+  readonly title: string
+  readonly stepCount: number
+  readonly prompt: string
+}
+
+export interface SampledTracePlan {
+  readonly runId: string
+  readonly sessionId: string
+  readonly primaryTraceId: string
+  readonly datasetId: TraceDatasetId
+  readonly category: ScenarioCategoryId
+  readonly depthTier: DepthTier
+  readonly title: string
+  readonly turnCount: number
+  readonly turns: readonly SampledTraceTurn[]
+}
+
+export interface SessionStoreConfig {
+  /** Maximum concurrent tracked replay sessions before LRU eviction. Default: 10,000. */
+  readonly maxSessions?: number
+  /** Idle TTL in milliseconds before a session cursor expires. Default: 30 minutes. */
+  readonly ttlMs?: number
+  /** Maximum consecutive `job_output` wait polls per step before loop-guard advances cursor. Default: 8. */
+  readonly maxJobWaitPolls?: number
+  /** Deterministic seed for traffic-mix session trace selection. Default: 20261231. */
+  readonly seed?: number
+  /** Normalize container-absolute prefixes (`/app/`, `/workspace/`, `/testbed/`) in file tool args. Default: true. */
+  readonly normalizeContainerPaths?: boolean
 }
 
 export interface FaultInjectionConfig {
@@ -204,16 +214,16 @@ export interface FaultInjectionConfig {
 export interface RecordReplayConfig {
   /** Path to `.jsonl` cassette file. */
   readonly cassettePath: string
-  /** If set, proxy unmatched requests to this upstream OpenAI-compatible base URL (e.g. `https://api.deepseek.com/v1`) and record them. */
+  /** If set, proxy unmatched requests to this upstream OpenAI-compatible base URL and record them. */
   readonly recordUpstreamUrl?: string
   /** Upstream Bearer API key used ONLY in record mode (never logged or written to cassette). */
   readonly recordApiKey?: string
 }
 
-export type ReasoningEffort = 'none' | 'short' | 'low' | 'medium' | 'high' | 'max'
+export type ReasoningEffort = 'none' | 'short' | 'recorded' | 'low' | 'medium' | 'high' | 'max'
 
 export interface ReasoningConfig {
-  /** Named effort preset (`none` | `short` | `low` | `medium` | `high` | `max`). Default: `short`. */
+  /** Named effort preset (`none` | `short`/`recorded` | `low` | `medium` | `high` | `max`). Default: `recorded` (`short`). */
   readonly effort?: ReasoningEffort
   /** Optional explicit minimum reasoning tokens per LLM call (overrides effort preset). */
   readonly minTokens?: number
@@ -228,7 +238,8 @@ export interface MockLlmServerConfig {
   readonly ttftMs: number
   readonly tokPerSec: number
   readonly reasoning?: ReasoningConfig
-  readonly selection?: DatasetSelectionOptions
+  readonly selection?: TraceSelectionOptions
+  readonly sessions?: SessionStoreConfig
   readonly faults?: FaultInjectionConfig
   readonly cassette?: RecordReplayConfig
 }
@@ -257,26 +268,8 @@ export interface CassetteEntry {
   }
 }
 
-export interface ScenarioDescriptor {
-  readonly id: string
-  readonly officialId: string
-  readonly datasetId: DatasetId
-  readonly category: CategoryId
-  readonly domain: DomainId
-  readonly title: string
-  readonly language: string
-  readonly difficulty: string
-  readonly sourceUrl: string
-  readonly turnCount: number
-  readonly turnTitles: readonly string[]
-}
-
-export interface SampledScenarioPlan extends ScenarioDescriptor {
-  readonly runId: string
-  readonly turns: ReadonlyArray<{
-    readonly turnIndex: number
-    readonly title: string
-    readonly prompt: string
-    readonly expectedMarker: string
-  }>
+export function classifyDepthTier(stepCount: number): DepthTier {
+  if (stepCount <= 5) return 'short'
+  if (stepCount <= 30) return 'medium'
+  return 'long'
 }

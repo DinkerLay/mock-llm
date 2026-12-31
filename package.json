@@ -1,7 +1,7 @@
 {
   "name": "@dinkerlay/mock-llm",
-  "version": "0.2.0",
-  "description": "High-concurrency multi-protocol Mock LLM server (OpenAI Chat Completions, Anthropic Messages, OpenAI Responses, Google Gemini) with selectable multi-domain benchmark traces and Record & Replay for load-testing AI Agent platforms.",
+  "version": "2.0.0",
+  "description": "High-concurrency multi-protocol Stateful Native-DSH Trace SSE Replayer (OpenAI Chat, Anthropic Messages, OpenAI Responses, Google Gemini) with 7-category traffic-mix sampling and Record & Replay.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -23,7 +23,7 @@
     "start": "node dist/src/cli.js serve",
     "dev": "pnpm run build && node dist/src/cli.js serve",
     "datasets": "pnpm run build && node dist/src/cli.js datasets",
-    "sync": "python3 scripts/sync_datasets.py",
+    "sync": "python3 scripts/sync_dsh_traces.py",
     "test": "pnpm run build && node --test dist/tests/*.test.js"
   },
   "engines": {

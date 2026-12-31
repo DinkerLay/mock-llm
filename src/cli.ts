@@ -37,6 +37,11 @@ import {
   ScenarioCatalog,
   validateProfile,
 } from './datasets/registry.js'
+import {
+  MAX_REASONING_TOKENS_CEILING,
+  resolveReasoningPolicy,
+  validateReasoningEffort,
+} from './protocols/index.js'
 import { startMockLlmServer } from './server.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -116,6 +121,9 @@ Serve Options:
   --model=mock-llm-v1            Model ID exposed in /v1/models (env: MOCK_LLM_MODEL)
   --tok-per-sec=200              Monotonic streaming token rate (env: MOCK_LLM_TOK_PER_SEC)
   --ttft-ms=320                  Mean time-to-first-token ms ±25% (env: MOCK_LLM_TTFT_MS)
+  --reasoning-effort=short       Reasoning length preset: none|short|low|medium|high|max (env: MOCK_LLM_REASONING_EFFORT)
+  --reasoning-min-tokens=N       Explicit min reasoning tokens/call 0..32000 (env: MOCK_LLM_REASONING_MIN_TOKENS)
+  --reasoning-max-tokens=N       Explicit max reasoning tokens/call 0..32000 (env: MOCK_LLM_REASONING_MAX_TOKENS)
   --profile=balanced             Preset: ${ALL_PROFILES.join(' | ')} (env: MOCK_LLM_PROFILE)
   --datasets=id1,id2             Explicit selectable datasets (comma-separated or "all")
   --categories=c1,c2             Filter categories: ${ALL_CATEGORIES.join(', ')}
@@ -241,12 +249,52 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
     throw new Error(`Invalid fault probabilities: --fault-429 (${rate429}) + --fault-503 (${rate503}) exceeds 1.0`)
   }
 
+  const rawReasoningEffort = flagStr(flags, 'reasoning-effort', 'MOCK_LLM_REASONING_EFFORT')
+  const reasoningEffort = rawReasoningEffort ? validateReasoningEffort(rawReasoningEffort) : undefined
+  const rawMinReasoning = flagStr(flags, 'reasoning-min-tokens', 'MOCK_LLM_REASONING_MIN_TOKENS')
+  const rawMaxReasoning = flagStr(flags, 'reasoning-max-tokens', 'MOCK_LLM_REASONING_MAX_TOKENS')
+  const reasoningMinTokens =
+    rawMinReasoning !== undefined
+      ? parseNumberFlag(flags, 'reasoning-min-tokens', 'MOCK_LLM_REASONING_MIN_TOKENS', 0, {
+          min: 0,
+          max: MAX_REASONING_TOKENS_CEILING,
+          integer: true,
+        })
+      : undefined
+  const reasoningMaxTokens =
+    rawMaxReasoning !== undefined
+      ? parseNumberFlag(flags, 'reasoning-max-tokens', 'MOCK_LLM_REASONING_MAX_TOKENS', 0, {
+          min: 0,
+          max: MAX_REASONING_TOKENS_CEILING,
+          integer: true,
+        })
+      : undefined
+  if (
+    reasoningMinTokens !== undefined &&
+    reasoningMaxTokens !== undefined &&
+    reasoningMinTokens > reasoningMaxTokens
+  ) {
+    throw new Error(
+      `Invalid reasoning bounds: --reasoning-min-tokens (${reasoningMinTokens}) exceeds --reasoning-max-tokens (${reasoningMaxTokens})`,
+    )
+  }
+  const reasoningConfig =
+    reasoningEffort !== undefined || reasoningMinTokens !== undefined || reasoningMaxTokens !== undefined
+      ? {
+          ...(reasoningEffort !== undefined ? { effort: reasoningEffort } : {}),
+          ...(reasoningMinTokens !== undefined ? { minTokens: reasoningMinTokens } : {}),
+          ...(reasoningMaxTokens !== undefined ? { maxTokens: reasoningMaxTokens } : {}),
+        }
+      : undefined
+  const effectiveReasoning = resolveReasoningPolicy(reasoningConfig)
+
   const inst = await startMockLlmServer({
     host,
     port,
     modelId,
     ttftMs,
     tokPerSec,
+    ...(reasoningConfig ? { reasoning: reasoningConfig } : {}),
     selection: {
       profile,
       datasets,
@@ -269,9 +317,13 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
     .map((d) => `${d.metadata.id}(${d.loadedScenarios})`)
     .join(', ')
 
+  const reasoningDesc =
+    effectiveReasoning.mode === 'range'
+      ? `${effectiveReasoning.effortLabel} (${effectiveReasoning.minTokens}-${effectiveReasoning.maxTokens} tok)`
+      : effectiveReasoning.effortLabel
   console.log(
     `[mock-llm] listening on http://${inst.host}:${inst.port} ` +
-      `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, scenarios=${inst.catalog.scenarios.length})`,
+      `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, reasoning=${reasoningDesc}, scenarios=${inst.catalog.scenarios.length})`,
   )
   console.log(
     `[mock-llm] protocols: openai-chat (/v1/chat/completions), anthropic-messages (/v1/messages), openai-responses (/v1/responses), gemini (/v1beta/models/:model:streamGenerateContent)`,

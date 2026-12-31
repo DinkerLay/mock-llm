@@ -13,6 +13,10 @@ services:
       MOCK_LLM_TOK_PER_SEC: "${MOCK_LLM_TOK_PER_SEC:-200}"
       MOCK_LLM_TTFT_MS: "${MOCK_LLM_TTFT_MS:-320}"
       MOCK_LLM_PROFILE: "${MOCK_LLM_PROFILE:-balanced}"
+      MOCK_LLM_REASONING_EFFORT: "${MOCK_LLM_REASONING_EFFORT:-short}"
+      # Optional: override reasoning token bounds explicitly (0..32000):
+      # MOCK_LLM_REASONING_MIN_TOKENS: "500"
+      # MOCK_LLM_REASONING_MAX_TOKENS: "2000"
       # Optional: select specific datasets or categories:
       # MOCK_LLM_DATASETS: "convfinqa,scicode,bigcodebench,design2code,hotpotqa"
       # MOCK_LLM_CATEGORIES: "swe-repo,finance,search-synthesis"

@@ -210,12 +210,24 @@ export interface RecordReplayConfig {
   readonly recordApiKey?: string
 }
 
+export type ReasoningEffort = 'none' | 'short' | 'low' | 'medium' | 'high' | 'max'
+
+export interface ReasoningConfig {
+  /** Named effort preset (`none` | `short` | `low` | `medium` | `high` | `max`). Default: `short`. */
+  readonly effort?: ReasoningEffort
+  /** Optional explicit minimum reasoning tokens per LLM call (overrides effort preset). */
+  readonly minTokens?: number
+  /** Optional explicit maximum reasoning tokens per LLM call (overrides effort preset). */
+  readonly maxTokens?: number
+}
+
 export interface MockLlmServerConfig {
   readonly host: string
   readonly port: number
   readonly modelId: string
   readonly ttftMs: number
   readonly tokPerSec: number
+  readonly reasoning?: ReasoningConfig
   readonly selection?: DatasetSelectionOptions
   readonly faults?: FaultInjectionConfig
   readonly cassette?: RecordReplayConfig

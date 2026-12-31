@@ -18,6 +18,7 @@ import {
   writeSseData,
   writeSseHeaders,
 } from './pacer.js'
+import { MAX_REASONING_TOKENS_CEILING, validateReasoningEffort } from './reasoning.js'
 import {
   ProtocolValidationError,
   type CanonicalCompletionPlan,
@@ -326,6 +327,39 @@ export function parseGeminiRequest(params: {
     }
   }
 
+  let reasoningOverride: CanonicalRequest['reasoningOverride']
+  const genCfg = (rawBody.generationConfig ?? rawBody.generation_config) as Record<string, unknown> | undefined
+  const thCfg =
+    genCfg && typeof genCfg === 'object'
+      ? ((genCfg.thinkingConfig ?? genCfg.thinking_config) as Record<string, unknown> | undefined)
+      : undefined
+  if (thCfg && typeof thCfg === 'object') {
+    const rawBudget = thCfg.thinkingBudget ?? thCfg.thinking_budget
+    const rawLevel = thCfg.thinkingLevel ?? thCfg.thinking_level
+    if (rawBudget !== undefined && rawBudget !== null) {
+      if (typeof rawBudget !== 'number' || !Number.isFinite(rawBudget) || rawBudget < -1) {
+        throw new ProtocolValidationError(
+          'Invalid "thinkingConfig.thinkingBudget": expected integer >= -1',
+          { status: 400, code: 'INVALID_ARGUMENT' },
+        )
+      }
+      if (rawBudget === 0) {
+        reasoningOverride = { effort: 'none' }
+      } else if (rawBudget > 0) {
+        const cap = Math.min(MAX_REASONING_TOKENS_CEILING, Math.round(rawBudget))
+        reasoningOverride = { minTokens: Math.min(cap, Math.max(16, Math.round(cap * 0.7))), maxTokens: cap }
+      }
+    } else if (rawLevel !== undefined && rawLevel !== null) {
+      if (typeof rawLevel !== 'string') {
+        throw new ProtocolValidationError('Invalid "thinkingConfig.thinkingLevel": expected string', {
+          status: 400,
+          code: 'INVALID_ARGUMENT',
+        })
+      }
+      reasoningOverride = { effort: validateReasoningEffort(rawLevel) }
+    }
+  }
+
   const resolvedModel = params.model.trim() || defaultModel
 
   return {
@@ -335,6 +369,7 @@ export function parseGeminiRequest(params: {
     messages,
     tools,
     rawBody,
+    ...(reasoningOverride ? { reasoningOverride } : {}),
     meta: { geminiSse },
   }
 }

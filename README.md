@@ -138,6 +138,14 @@ node dist/src/cli.js serve \
 
 # Inject deterministic transient faults to test client retry logic
 node dist/src/cli.js serve --profile=balanced --fault-429=0.02 --fault-503=0.01
+
+# Configure AA-calibrated reasoning / thinking token length (none|short|low|medium|high|max or custom range)
+node dist/src/cli.js serve --profile=balanced --reasoning-effort=medium          # 600–2,000 reasoning tokens/call
+node dist/src/cli.js serve --profile=balanced --reasoning-min-tokens=500 --reasoning-max-tokens=2000
+node dist/src/cli.js serve --profile=balanced --reasoning-effort=none            # non-reasoning model simulation
+# Per-request overrides also work without restart via SDK fields (`reasoning_effort`, `reasoning.effort`,
+# `thinking.budget_tokens`, `generationConfig.thinkingConfig.thinkingBudget`) or headers:
+#   -H 'X-Mock-Reasoning-Effort: high'  |  -H 'X-Mock-Reasoning-Tokens: 500-2000'
 ```
 
 ### 4. Record & Replay Real LLM Sessions (Zero Ongoing Cost)

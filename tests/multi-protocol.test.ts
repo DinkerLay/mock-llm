@@ -1674,3 +1674,412 @@ test('9. Stateless OpenAI Responses Multi-Turn Sandbox Round-Trip + C5 VERIFIED_
   }
 })
 
+test('10. Configurable Reasoning Length (CLI/Server Presets, Custom Min/Max, 4-Protocol SDK Overrides, Headers & Fail-Loud Validation)', async () => {
+  const approxTok = (s: string) => Math.ceil(s.length / 4)
+
+  // 10a. Startup config validation must fail loudly on inverted or out-of-range bounds
+  await assert.rejects(
+    () =>
+      startMockLlmServer({
+        host: '127.0.0.1',
+        port: 0,
+        modelId: 'mock-llm-v1',
+        ttftMs: 0,
+        tokPerSec: 100_000,
+        reasoning: { minTokens: 2000, maxTokens: 500 },
+        selection: { profile: 'starter', includeBuiltinStarter: true },
+      }),
+    /cannot exceed maxTokens/,
+  )
+  await assert.rejects(
+    () =>
+      startMockLlmServer({
+        host: '127.0.0.1',
+        port: 0,
+        modelId: 'mock-llm-v1',
+        ttftMs: 0,
+        tokPerSec: 100_000,
+        reasoning: { maxTokens: 99_999 },
+        selection: { profile: 'starter', includeBuiltinStarter: true },
+      }),
+    /Invalid reasoning\.maxTokens/,
+  )
+
+  // 10b. Server-wide `effort: 'none'` omits reasoning across ALL 4 protocols, while per-request header can re-enable
+  const srvNone = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v1',
+    ttftMs: 0,
+    tokPerSec: 100_000,
+    reasoning: { effort: 'none' },
+    selection: { profile: 'starter', includeBuiltinStarter: true },
+  })
+  try {
+    const base = `http://127.0.0.1:${srvNone.port}`
+    const h = (await (await fetch(`${base}/health`)).json()) as {
+      configuredReasoning: { mode: string; effort: string; minTokens: number; maxTokens: number }
+    }
+    assert.deepEqual(h.configuredReasoning, { mode: 'none', effort: 'none', minTokens: 0, maxTokens: 0 })
+
+    // OpenAI Chat (non-stream)
+    const chatRes = (await (
+      await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'mock-llm-v1', stream: false, messages: [{ role: 'user', content: 'no think' }] }),
+      })
+    ).json()) as {
+      choices: Array<{ message: { reasoning_content?: string; content: string } }>
+      usage: { completion_tokens_details: { reasoning_tokens: number } }
+    }
+    assert.equal(chatRes.choices[0]?.message.reasoning_content, undefined)
+    assert.equal(chatRes.usage.completion_tokens_details.reasoning_tokens, 0)
+
+    // Anthropic Messages (stream)
+    const anthNone = await consumeAnthropicSse(
+      await fetch(`${base}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'mock-llm-v1', max_tokens: 512, stream: true, messages: [{ role: 'user', content: 'no think' }] }),
+      }),
+    )
+    assert.equal(anthNone.thinking, '')
+    assert.ok(anthNone.text.includes('reasoning `none`'))
+
+    // OpenAI Responses (non-stream)
+    const respNone = (await (
+      await fetch(`${base}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'mock-llm-v1', stream: false, input: 'no think' }),
+      })
+    ).json()) as {
+      output: Array<{ type: string }>
+      usage: { output_tokens_details: { reasoning_tokens: number } }
+    }
+    assert.equal(respNone.output.some((o) => o.type === 'reasoning'), false)
+    assert.equal(respNone.usage.output_tokens_details.reasoning_tokens, 0)
+
+    // Gemini (non-stream)
+    const gemNone = (await (
+      await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'no think' }] }] }),
+      })
+    ).json()) as {
+      candidates: Array<{ content: { parts: Array<{ thought?: boolean }> } }>
+      usageMetadata: { thoughtsTokenCount?: number }
+    }
+    assert.equal(gemNone.candidates[0]?.content.parts.some((p) => p.thought === true), false)
+    assert.equal(gemNone.usageMetadata.thoughtsTokenCount, undefined)
+
+    // Header override re-enables exact 600-token reasoning on top of `none` server
+    const chatOver = (await (
+      await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mock-reasoning-tokens': '600' },
+        body: JSON.stringify({ model: 'mock-llm-v1', stream: false, messages: [{ role: 'user', content: 're-enable' }] }),
+      })
+    ).json()) as {
+      choices: Array<{ message: { reasoning_content?: string } }>
+      usage: { completion_tokens_details: { reasoning_tokens: number } }
+    }
+    const rTok = chatOver.usage.completion_tokens_details.reasoning_tokens
+    assert.ok(rTok >= 575 && rTok <= 625, `Expected ~600 reasoning tokens via header, got ${rTok}`)
+    assert.ok((chatOver.choices[0]?.message.reasoning_content ?? '').length >= 2300)
+  } finally {
+    await srvNone.close()
+  }
+
+  // 10c. Server-wide custom range [500, 800] preserves multi-turn VERIFIED_PASS while sizing every step's CoT
+  const srvRange = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v1',
+    ttftMs: 0,
+    tokPerSec: 100_000,
+    reasoning: { minTokens: 500, maxTokens: 800 },
+    selection: { profile: 'starter', includeBuiltinStarter: true },
+  })
+  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mock-llm-reasoning-range-'))
+  try {
+    const base = `http://127.0.0.1:${srvRange.port}`
+    const h = (await (await fetch(`${base}/health`)).json()) as {
+      configuredReasoning: { mode: string; effort: string; minTokens: number; maxTokens: number }
+    }
+    assert.deepEqual(h.configuredReasoning, {
+      mode: 'range',
+      effort: 'custom:500-800',
+      minTokens: 500,
+      maxTokens: 800,
+    })
+
+    const sampleRes = await fetch(`${base}/v1/scenarios/sample`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ count: 1, seed: 77, categories: ['coding'] }),
+    })
+    const plan = ((await sampleRes.json()) as { items: SampledScenarioPlan[] }).items[0]!
+    const turn = plan.turns[0]!
+    const msgs: unknown[] = [{ role: 'user', content: turn.prompt }]
+    let stepsChecked = 0
+    let passed = false
+    for (let guard = 0; guard < 10; guard++) {
+      const resp = (await (
+        await fetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'mock-llm-v1', stream: false, messages: msgs }),
+        })
+      ).json()) as {
+        choices: Array<{
+          message: {
+            reasoning_content?: string
+            content?: string | null
+            tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>
+          }
+        }>
+        usage: { completion_tokens_details: { reasoning_tokens: number } }
+      }
+      const msg = resp.choices[0]!.message
+      const rt = resp.usage.completion_tokens_details.reasoning_tokens
+      assert.ok(rt >= 480 && rt <= 820, `Expected scenario step reasoning in [480, 820], got ${rt}`)
+      stepsChecked++
+      if (!msg.tool_calls || msg.tool_calls.length === 0) {
+        assert.ok((msg.content ?? '').includes('VERIFIED_PASS') && (msg.content ?? '').includes(turn.expectedMarker))
+        passed = true
+        break
+      }
+      msgs.push({ role: 'assistant', content: msg.content ?? '', tool_calls: msg.tool_calls })
+      for (const tc of msg.tool_calls) {
+        const out = executeToolLocally(workDir, tc.function.name, JSON.parse(tc.function.arguments) as Record<string, unknown>)
+        msgs.push({ role: 'tool', tool_call_id: tc.id, content: out })
+      }
+    }
+    assert.equal(passed, true)
+    assert.ok(stepsChecked >= 2)
+  } finally {
+    await srvRange.close()
+    await fsp.rm(workDir, { recursive: true, force: true })
+  }
+
+  // 10d. Native per-request SDK overrides across all 4 protocols + Header precedence + 400 fail-loud validation
+  const srvDef = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v1',
+    ttftMs: 0,
+    tokPerSec: 100_000,
+    selection: { profile: 'starter', includeBuiltinStarter: true },
+  })
+  try {
+    const base = `http://127.0.0.1:${srvDef.port}`
+
+    // OpenAI Chat native `reasoning_effort: "medium"` -> [600, 2000]
+    const chatMed = (await (
+      await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          stream: false,
+          reasoning_effort: 'medium',
+          messages: [{ role: 'user', content: 'medium effort check' }],
+        }),
+      })
+    ).json()) as { usage: { completion_tokens_details: { reasoning_tokens: number } } }
+    assert.ok(
+      chatMed.usage.completion_tokens_details.reasoning_tokens >= 580 &&
+        chatMed.usage.completion_tokens_details.reasoning_tokens <= 2050,
+      `OpenAI Chat medium reasoning out of range: ${chatMed.usage.completion_tokens_details.reasoning_tokens}`,
+    )
+
+    // OpenAI Responses native `reasoning: { effort: "low" }` -> [200, 600] & `"xhigh"` -> [6000, 16000]
+    const respLow = (await (
+      await fetch(`${base}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          stream: false,
+          reasoning: { effort: 'low' },
+          input: 'low effort responses',
+        }),
+      })
+    ).json()) as { usage: { output_tokens_details: { reasoning_tokens: number } } }
+    assert.ok(
+      respLow.usage.output_tokens_details.reasoning_tokens >= 180 &&
+        respLow.usage.output_tokens_details.reasoning_tokens <= 625,
+    )
+
+    const respXHigh = (await (
+      await fetch(`${base}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          stream: false,
+          reasoning: { effort: 'xhigh' },
+          input: 'xhigh effort responses',
+        }),
+      })
+    ).json()) as { usage: { output_tokens_details: { reasoning_tokens: number } } }
+    assert.ok(
+      respXHigh.usage.output_tokens_details.reasoning_tokens >= 5900 &&
+        respXHigh.usage.output_tokens_details.reasoning_tokens <= 16_200,
+    )
+
+    // Anthropic native `thinking: { type: "enabled", budget_tokens: 1200 }` -> [840, 1200] & `disabled` -> none
+    const anthBudget = (await (
+      await fetch(`${base}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          max_tokens: 4096,
+          stream: false,
+          thinking: { type: 'enabled', budget_tokens: 1200 },
+          messages: [{ role: 'user', content: 'anthropic budget 1200' }],
+        }),
+      })
+    ).json()) as { content: Array<{ type: string; thinking?: string }> }
+    const thinkingBlk = anthBudget.content.find((b) => b.type === 'thinking')
+    assert.ok(thinkingBlk && typeof thinkingBlk.thinking === 'string')
+    const anthTok = approxTok(thinkingBlk.thinking)
+    assert.ok(anthTok >= 810 && anthTok <= 1230, `Anthropic budget_tokens=1200 produced ${anthTok} tok`)
+
+    const anthDisabled = (await (
+      await fetch(`${base}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          max_tokens: 1024,
+          stream: false,
+          thinking: { type: 'disabled' },
+          messages: [{ role: 'user', content: 'disable thinking' }],
+        }),
+      })
+    ).json()) as { content: Array<{ type: string }> }
+    assert.equal(anthDisabled.content.some((b) => b.type === 'thinking'), false)
+
+    const anthOutputEffort = (await (
+      await fetch(`${base}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          max_tokens: 1024,
+          stream: false,
+          output_config: { effort: 'low' },
+          messages: [{ role: 'user', content: 'adaptive effort' }],
+        }),
+      })
+    ).json()) as { content: Array<{ type: string; thinking?: string }> }
+    const outEffortTok = approxTok(anthOutputEffort.content.find((b) => b.type === 'thinking')?.thinking ?? '')
+    assert.ok(outEffortTok >= 180 && outEffortTok <= 625)
+
+    // Gemini native `thinkingConfig.thinkingBudget` (1000 & 0) and `thinkingLevel: "LOW"`
+    const gemBudget = (await (
+      await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'gemini budget 1000' }] }],
+          generationConfig: { thinkingConfig: { thinkingBudget: 1000 } },
+        }),
+      })
+    ).json()) as { usageMetadata: { thoughtsTokenCount?: number } }
+    assert.ok(
+      (gemBudget.usageMetadata.thoughtsTokenCount ?? 0) >= 680 &&
+        (gemBudget.usageMetadata.thoughtsTokenCount ?? 0) <= 1030,
+    )
+
+    const gemZero = (await (
+      await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'gemini zero' }] }],
+          generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
+        }),
+      })
+    ).json()) as { usageMetadata: { thoughtsTokenCount?: number } }
+    assert.equal(gemZero.usageMetadata.thoughtsTokenCount, undefined)
+
+    const gemLevel = (await (
+      await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'gemini level' }] }],
+          generationConfig: { thinkingConfig: { thinkingLevel: 'LOW' } },
+        }),
+      })
+    ).json()) as { usageMetadata: { thoughtsTokenCount?: number } }
+    assert.ok(
+      (gemLevel.usageMetadata.thoughtsTokenCount ?? 0) >= 180 &&
+        (gemLevel.usageMetadata.thoughtsTokenCount ?? 0) <= 625,
+    )
+
+    // Header overrides SDK body (`X-Mock-Reasoning-Tokens: 500-2000` wins over `reasoning_effort: "none"`)
+    const headerWins = (await (
+      await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mock-reasoning-tokens': '500-2000' },
+        body: JSON.stringify({
+          model: 'mock-llm-v1',
+          stream: false,
+          reasoning_effort: 'none',
+          messages: [{ role: 'user', content: 'header wins over body' }],
+        }),
+      })
+    ).json()) as { usage: { completion_tokens_details: { reasoning_tokens: number } } }
+    assert.ok(
+      headerWins.usage.completion_tokens_details.reasoning_tokens >= 480 &&
+        headerWins.usage.completion_tokens_details.reasoning_tokens <= 2050,
+    )
+
+    // Fail-loud 400 validation in each protocol's native error schema
+    const badRange = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-mock-reasoning-tokens': '900-500' },
+      body: JSON.stringify({ model: 'mock-llm-v1', messages: [{ role: 'user', content: 'bad' }] }),
+    })
+    assert.equal(badRange.status, 400)
+    assert.equal(((await badRange.json()) as { error: { code: string } }).error.code, 'invalid_reasoning_tokens')
+
+    const badCeiling = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-mock-reasoning-tokens': '999999' },
+      body: JSON.stringify({ model: 'mock-llm-v1', messages: [{ role: 'user', content: 'bad' }] }),
+    })
+    assert.equal(badCeiling.status, 400)
+    assert.equal(((await badCeiling.json()) as { type: string }).type, 'error')
+
+    const badEffort = await fetch(`${base}/v1beta/models/mock-llm-v1:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-mock-reasoning-effort': 'bogus' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'bad' }] }] }),
+    })
+    assert.equal(badEffort.status, 400)
+    assert.equal(((await badEffort.json()) as { error: { status: string } }).error.status, 'INVALID_ARGUMENT')
+
+    const badAnthropicBudget = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'mock-llm-v1',
+        thinking: { type: 'enabled', budget_tokens: -5 },
+        messages: [{ role: 'user', content: 'bad' }],
+      }),
+    })
+    assert.equal(badAnthropicBudget.status, 400)
+  } finally {
+    await srvDef.close()
+  }
+})
+
+

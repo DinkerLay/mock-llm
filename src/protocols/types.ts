@@ -60,6 +60,12 @@ export interface CanonicalRequest {
    * or persisted across hops).
    */
   readonly chainHistoryBase?: readonly CanonicalMessage[]
+  /** Optional per-request reasoning length override parsed from native SDK fields or HTTP headers. */
+  readonly reasoningOverride?: {
+    readonly effort?: 'none' | 'short' | 'low' | 'medium' | 'high' | 'max'
+    readonly minTokens?: number
+    readonly maxTokens?: number
+  }
   /** Optional protocol-specific hints preserved for serialization / state chaining. */
   readonly meta?: {
     readonly geminiSse?: boolean

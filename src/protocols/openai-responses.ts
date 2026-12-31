@@ -22,6 +22,7 @@ import {
   writeSseHeaders,
 } from './pacer.js'
 import { sendOpenAiError } from './openai-chat.js'
+import { validateReasoningEffort } from './reasoning.js'
 import {
   ProtocolValidationError,
   type CanonicalCompletionPlan,
@@ -298,6 +299,28 @@ export function parseOpenAiResponsesRequest(
     }
   }
 
+  let reasoningOverride: CanonicalRequest['reasoningOverride']
+  if (rawBody.reasoning !== undefined && rawBody.reasoning !== null) {
+    if (typeof rawBody.reasoning !== 'object' || Array.isArray(rawBody.reasoning)) {
+      throw new ProtocolValidationError('Invalid "reasoning": expected object', {
+        code: 'invalid_reasoning',
+      })
+    }
+  }
+  const rawReasoningObj = rawBody.reasoning as { effort?: unknown } | undefined
+  const rawEffort =
+    rawReasoningObj && typeof rawReasoningObj === 'object' && rawReasoningObj.effort !== undefined
+      ? rawReasoningObj.effort
+      : rawBody.reasoning_effort
+  if (rawEffort !== undefined && rawEffort !== null) {
+    if (typeof rawEffort !== 'string') {
+      throw new ProtocolValidationError('Invalid "reasoning.effort": expected string', {
+        code: 'invalid_reasoning_effort',
+      })
+    }
+    reasoningOverride = { effort: validateReasoningEffort(rawEffort) }
+  }
+
   const model = typeof body.model === 'string' && body.model.trim().length > 0 ? body.model.trim() : defaultModel
   const stream = body.stream === true
   const messages = requestInstructionMsg ? [requestInstructionMsg, ...chainMessages] : chainMessages
@@ -310,6 +333,7 @@ export function parseOpenAiResponsesRequest(
     chainHistoryBase: chainMessages,
     tools,
     rawBody,
+    ...(reasoningOverride ? { reasoningOverride } : {}),
     meta: { ...(previousResponseId ? { previousResponseId } : {}) },
   }
 }

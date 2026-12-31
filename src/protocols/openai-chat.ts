@@ -16,6 +16,7 @@ import {
   writeSseData,
   writeSseHeaders,
 } from './pacer.js'
+import { validateReasoningEffort } from './reasoning.js'
 import {
   ProtocolValidationError,
   type CanonicalCompletionPlan,
@@ -45,6 +46,7 @@ interface OpenAiChatRequestBody {
   messages?: unknown
   tools?: unknown
   stream?: unknown
+  reasoning_effort?: unknown
   stream_options?: { include_usage?: unknown }
 }
 
@@ -132,6 +134,16 @@ export function parseOpenAiChatRequest(
     }
   }
 
+  let reasoningOverride: CanonicalRequest['reasoningOverride']
+  if (body.reasoning_effort !== undefined && body.reasoning_effort !== null) {
+    if (typeof body.reasoning_effort !== 'string') {
+      throw new ProtocolValidationError('Invalid "reasoning_effort": expected string', {
+        code: 'invalid_reasoning_effort',
+      })
+    }
+    reasoningOverride = { effort: validateReasoningEffort(body.reasoning_effort) }
+  }
+
   const model = typeof body.model === 'string' && body.model.trim().length > 0 ? body.model.trim() : defaultModel
   const stream = body.stream === true
   const includeUsage = body.stream_options?.include_usage !== false
@@ -143,6 +155,7 @@ export function parseOpenAiChatRequest(
     messages,
     tools,
     rawBody,
+    ...(reasoningOverride ? { reasoningOverride } : {}),
     meta: { includeUsage },
   }
 }
@@ -153,7 +166,7 @@ export async function sendOpenAiChatCompletion(
 ): Promise<StreamDeliveryStats> {
   const hasTools = Array.isArray(plan.toolCalls) && plan.toolCalls.length > 0
   const finishReason = hasTools ? 'tool_calls' : 'stop'
-  const { completionTokens } = estimateCompletionTokens(plan)
+  const { completionTokens, reasoningTokens } = estimateCompletionTokens(plan)
 
   if (plan.ttftMs > 0) await sleep(plan.ttftMs)
   if (res.writableEnded || res.destroyed) {
@@ -191,6 +204,7 @@ export async function sendOpenAiChatCompletion(
           prompt_tokens: plan.promptTokens,
           completion_tokens: completionTokens,
           total_tokens: plan.promptTokens + completionTokens,
+          completion_tokens_details: { reasoning_tokens: reasoningTokens },
         },
       }),
     )
@@ -375,6 +389,7 @@ export async function sendOpenAiChatCompletion(
         prompt_tokens: plan.promptTokens,
         completion_tokens: finalCompletionTokens,
         total_tokens: plan.promptTokens + finalCompletionTokens,
+        completion_tokens_details: { reasoning_tokens: reasoningTokens },
       },
     })
     if (!okUsage) return disconnectedStats(false)

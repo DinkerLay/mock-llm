@@ -22,6 +22,7 @@ import {
   writeNamedSse,
   writeSseHeaders,
 } from './pacer.js'
+import { MAX_REASONING_TOKENS_CEILING, validateReasoningEffort } from './reasoning.js'
 import {
   ProtocolValidationError,
   type CanonicalCompletionPlan,
@@ -59,6 +60,8 @@ interface AnthropicRequestBody {
   tools?: unknown
   stream?: unknown
   max_tokens?: unknown
+  thinking?: unknown
+  output_config?: unknown
 }
 
 export function sendAnthropicError(res: ServerResponse, err: ProtocolErrorShape): void {
@@ -216,6 +219,45 @@ export function parseAnthropicRequest(
     }
   }
 
+  let reasoningOverride: CanonicalRequest['reasoningOverride']
+  if (body.thinking !== undefined && body.thinking !== null) {
+    if (typeof body.thinking !== 'object' || Array.isArray(body.thinking)) {
+      throw new ProtocolValidationError('Invalid "thinking": expected object', { code: 'invalid_thinking' })
+    }
+    const th = body.thinking as { type?: unknown; budget_tokens?: unknown }
+    if (th.type === 'disabled') {
+      reasoningOverride = { effort: 'none' }
+    } else if (th.type === 'enabled' && th.budget_tokens !== undefined && th.budget_tokens !== null) {
+      if (typeof th.budget_tokens !== 'number' || !Number.isFinite(th.budget_tokens) || th.budget_tokens < 0) {
+        throw new ProtocolValidationError('Invalid "thinking.budget_tokens": expected non-negative number', {
+          code: 'invalid_thinking_budget',
+        })
+      }
+      const cap = Math.min(MAX_REASONING_TOKENS_CEILING, Math.round(th.budget_tokens))
+      if (cap === 0) {
+        reasoningOverride = { effort: 'none' }
+      } else {
+        reasoningOverride = { minTokens: Math.min(cap, Math.max(16, Math.round(cap * 0.7))), maxTokens: cap }
+      }
+    }
+  }
+  if (!reasoningOverride && body.output_config !== undefined && body.output_config !== null) {
+    if (typeof body.output_config !== 'object' || Array.isArray(body.output_config)) {
+      throw new ProtocolValidationError('Invalid "output_config": expected object', { code: 'invalid_output_config' })
+    }
+    const effort = (body.output_config as { effort?: unknown }).effort
+    if (effort !== undefined && effort !== null) {
+      if (typeof effort !== 'string') {
+        throw new ProtocolValidationError('Invalid "output_config.effort": expected string', {
+          code: 'invalid_reasoning_effort',
+        })
+      }
+      if (effort.trim().length > 0) {
+        reasoningOverride = { effort: validateReasoningEffort(effort) }
+      }
+    }
+  }
+
   const model = typeof body.model === 'string' && body.model.trim().length > 0 ? body.model.trim() : defaultModel
   const stream = body.stream === true
 
@@ -226,6 +268,7 @@ export function parseAnthropicRequest(
     messages,
     tools,
     rawBody,
+    ...(reasoningOverride ? { reasoningOverride } : {}),
   }
 }
 

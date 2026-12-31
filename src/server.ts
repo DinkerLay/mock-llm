@@ -41,8 +41,10 @@ import {
   anthropicMessagesCodec,
   buildGeminiModelDescriptor,
   CHARS_PER_TOKEN,
+  extractHeaderReasoningOverride,
   geminiCodec,
   matchGeminiRoute,
+  MAX_REASONING_TOKENS_CEILING,
   openAiChatCodec,
   openAiResponsesCodec,
   parseAnthropicRequest,
@@ -50,8 +52,11 @@ import {
   parseOpenAiChatRequest,
   parseOpenAiResponsesRequest,
   ProtocolValidationError,
+  resolveReasoningPolicy,
   resolveToolCallName,
   ResponseHistoryStore,
+  synthesizeReasoning,
+  validateReasoningEffort,
   type CanonicalCompletionPlan,
   type CanonicalMessage,
   type CanonicalRequest,
@@ -252,6 +257,35 @@ export interface RunningMockLlmServer {
 }
 
 export async function startMockLlmServer(config: MockLlmServerConfig): Promise<RunningMockLlmServer> {
+  if (config.reasoning) {
+    if (config.reasoning.effort !== undefined) {
+      validateReasoningEffort(config.reasoning.effort)
+    }
+    const { minTokens, maxTokens } = config.reasoning
+    if (
+      minTokens !== undefined &&
+      (!Number.isInteger(minTokens) || minTokens < 0 || minTokens > MAX_REASONING_TOKENS_CEILING)
+    ) {
+      throw new RangeError(
+        `Invalid reasoning.minTokens (${minTokens}): expected integer in [0, ${MAX_REASONING_TOKENS_CEILING}]`,
+      )
+    }
+    if (
+      maxTokens !== undefined &&
+      (!Number.isInteger(maxTokens) || maxTokens < 0 || maxTokens > MAX_REASONING_TOKENS_CEILING)
+    ) {
+      throw new RangeError(
+        `Invalid reasoning.maxTokens (${maxTokens}): expected integer in [0, ${MAX_REASONING_TOKENS_CEILING}]`,
+      )
+    }
+    if (minTokens !== undefined && maxTokens !== undefined && minTokens > maxTokens) {
+      throw new RangeError(
+        `Invalid reasoning bounds: minTokens (${minTokens}) cannot exceed maxTokens (${maxTokens})`,
+      )
+    }
+  }
+  const defaultReasoningPolicy = resolveReasoningPolicy(config.reasoning)
+
   const catalog = new ScenarioCatalog(config.selection)
   const cassetteStore = config.cassette ? new CassetteStore(config.cassette.cassettePath) : null
   const responseHistory = new ResponseHistoryStore()
@@ -320,10 +354,17 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
    * Single Source of Truth Inference Handler shared across ALL 4 wire protocols.
    */
   const handleCanonicalInference = async (
+    req: IncomingMessage,
     res: ServerResponse,
     canonical: CanonicalRequest,
     codec: ProtocolCodec,
   ): Promise<void> => {
+    const headerReasoningOverride = extractHeaderReasoningOverride(req.headers)
+    const reasoningPolicy = resolveReasoningPolicy(
+      config.reasoning,
+      headerReasoningOverride ?? canonical.reasoningOverride,
+    )
+
     requestsTotal++
     requestsByProtocol[canonical.protocol]++
 
@@ -500,6 +541,13 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     if (!foundTag) {
       const lastUser = [...canonical.messages].reverse().find((m) => m.role === 'user')
       const userPrompt = (lastUser?.content ?? '').trim().slice(0, 240)
+      const baseFreeformReasoning = `Analyzing interactive prompt ("${userPrompt || 'hello'}") over ${canonical.protocol} and streaming a concise summary at ${config.tokPerSec} tok/s.`
+      const finalFreeformReasoning = synthesizeReasoning({
+        baseReasoning: baseFreeformReasoning,
+        policy: reasoningPolicy,
+        contextHint: userPrompt || 'interactive prompt',
+        seedKey: `${canonical.protocol}|freeform|${userPrompt}`,
+      })
       activeStreams++
       peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
       try {
@@ -509,9 +557,9 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           created,
           model: canonical.model,
           stream: canonical.stream,
-          reasoning: `Analyzing interactive prompt ("${userPrompt || 'hello'}") over ${canonical.protocol} and streaming a concise summary at ${config.tokPerSec} tok/s.`,
+          reasoning: finalFreeformReasoning,
           content:
-            `Hello from **@dinkerlay/mock-llm** (model \`${config.modelId}\`, protocol \`${canonical.protocol}\`, streaming at **${config.tokPerSec} tok/s**).\n\n` +
+            `Hello from **@dinkerlay/mock-llm** (model \`${config.modelId}\`, protocol \`${canonical.protocol}\`, streaming at **${config.tokPerSec} tok/s**, reasoning \`${reasoningPolicy.effortLabel}\`).\n\n` +
             `- **Profile**: \`${catalog.profile}\` (**${catalog.scenarios.length}** enabled multi-turn scenarios across **${ALL_CATEGORIES.filter((c) => (catalog.byCategory.get(c)?.length ?? 0) > 0).length}** categories)\n` +
             `- **Prompt Received**: ${userPrompt || '(empty)'}\n` +
             `- **Inspect Datasets**: \`GET /v1/datasets\` | **Sample Plans**: \`POST /v1/scenarios/sample\``,
@@ -589,13 +637,19 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         const groundedReasoning = prevToolSnippet
           ? `Observed prior tool output: "${prevToolSnippet}". ${step.reasoning}`
           : step.reasoning
+        const finalStepReasoning = synthesizeReasoning({
+          baseReasoning: groundedReasoning,
+          policy: reasoningPolicy,
+          contextHint: `${scenario.id} step ${stepIdx + 1}/${steps.length} (${resolvedToolName})`,
+          seedKey: `${scenario.id}|${tag.runId}|t${tag.turnIdx}|s${stepIdx}`,
+        })
         toolCallsEmitted++
         const plan: CanonicalCompletionPlan = {
           id: completionId,
           created,
           model: canonical.model,
           stream: canonical.stream,
-          reasoning: groundedReasoning,
+          reasoning: finalStepReasoning,
           content: step.assistantLead,
           toolCalls: [{ id: callId, name: resolvedToolName, arguments: argsJson }],
           paceArgs: step.paceArgs !== false,
@@ -622,12 +676,18 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         else verifiedFailCount++
 
         const finalResp = turn.buildFinalResponse(tag.runId, verification)
+        const finalSummaryReasoning = synthesizeReasoning({
+          baseReasoning: finalResp.reasoning,
+          policy: reasoningPolicy,
+          contextHint: `${scenario.id} final verification (${verification.passed ? 'PASS' : 'FAIL'})`,
+          seedKey: `${scenario.id}|${tag.runId}|t${tag.turnIdx}|final`,
+        })
         const plan: CanonicalCompletionPlan = {
           id: completionId,
           created,
           model: canonical.model,
           stream: canonical.stream,
-          reasoning: finalResp.reasoning,
+          reasoning: finalSummaryReasoning,
           content: finalResp.content,
           paceArgs: true,
           promptTokens,
@@ -676,6 +736,12 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       effectiveCategoryWeights: catalog.effectiveWeights,
       configuredTtftMs: config.ttftMs,
       configuredTokPerSec: config.tokPerSec,
+      configuredReasoning: {
+        mode: defaultReasoningPolicy.mode,
+        effort: defaultReasoningPolicy.effortLabel,
+        minTokens: defaultReasoningPolicy.minTokens,
+        maxTokens: defaultReasoningPolicy.maxTokens,
+      },
       actualAvgTokPerSec: avgTokPerSec,
       pacedStreamsCompleted,
       requestsTotal,
@@ -930,7 +996,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           activeCodec = openAiChatCodec
           const rawBody = await readJsonBody<Record<string, unknown>>(req)
           const canonical = parseOpenAiChatRequest(rawBody, config.modelId)
-          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
         }
 
@@ -947,7 +1013,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           activeCodec = anthropicMessagesCodec
           const rawBody = await readJsonBody<Record<string, unknown>>(req)
           const canonical = parseAnthropicRequest(rawBody, config.modelId)
-          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
         }
 
@@ -956,7 +1022,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           activeCodec = openAiResponsesCodec
           const rawBody = await readJsonBody<Record<string, unknown>>(req)
           const canonical = parseOpenAiResponsesRequest(rawBody, config.modelId, responseHistory)
-          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
         }
 
@@ -998,7 +1064,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
             altParam: url.searchParams.get('alt'),
             defaultModel: config.modelId,
           })
-          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
         }
 

@@ -720,10 +720,12 @@ test('7. Round-1 L2 Review C5 Regressions (P0-2/P0-3/P0-5/P1-1/P1-3/P1-4/P1-5/P2
     assert.equal(hAfterNonStream.pacedStreamsCompleted, 0)
     assert.equal(hAfterNonStream.actualAvgTokPerSec, 200)
 
-    // P1-4: Invalid HTTP query/body params return 400 loudly
+    // P1-4 / P2-6: Invalid or empty HTTP query/body params return 400 loudly
     for (const badPath of [
       '/v1/scenarios?offset=abc',
+      '/v1/scenarios?offset=',
       '/v1/scenarios?limit=0',
+      '/v1/scenarios?limit=',
       '/v1/scenarios?domain=bogus',
     ]) {
       const r = await fetch(`${baseUrl}${badPath}`)

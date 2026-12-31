@@ -1598,10 +1598,16 @@ def sync_aider_polyglot(limit: int, cache_dir: Path, workers: int) -> tuple[list
                         return None, "cpp:unsafe-example-path"
                     if ep2.exists():
                         setup[sol_files[idx2]] = ep2.read_text(encoding="utf8", errors="ignore")
-            # Exercism C++ tests use Catch2 v2 (`<catch2/catch.hpp>`) gated by EXERCISM_TEST_SUITE + EXERCISM_RUN_ALL_TESTS
-            setup["tests_main.cpp"] = "#define CATCH_CONFIG_MAIN\n#include <catch2/catch.hpp>\n"
-            verify_cmd = "g++ -std=c++17 -O2 -DEXERCISM_TEST_SUITE -DEXERCISM_RUN_ALL_TESTS -I. *.cpp -o test_bin && ./test_bin"
-            ok, reason = probe_python_script(setup, sol_path, sol_code, verify_cmd, timeout=25.0)
+            # Exercism C++ tests use Catch2 v2 (`<catch2/catch.hpp>`) gated by EXERCISM_TEST_SUITE + EXERCISM_RUN_ALL_TESTS.
+            # Linking precompiled `/usr/local/lib/catch2_main.o` with `-O0` compiles in ~2s instead of >30s!
+            if Path("/usr/local/lib/catch2_main.o").exists():
+                verify_cmd = "g++ -std=c++17 -O0 -DEXERCISM_TEST_SUITE -DEXERCISM_RUN_ALL_TESTS -I. *.cpp /usr/local/lib/catch2_main.o -o test_bin && ./test_bin"
+                cpp_timeout = 25.0
+            else:
+                setup["tests_main.cpp"] = "#define CATCH_CONFIG_MAIN\n#include <catch2/catch.hpp>\n"
+                verify_cmd = "g++ -std=c++17 -O0 -DEXERCISM_TEST_SUITE -DEXERCISM_RUN_ALL_TESTS -I. *.cpp -o test_bin && ./test_bin"
+                cpp_timeout = 45.0
+            ok, reason = probe_python_script(setup, sol_path, sol_code, verify_cmd, timeout=cpp_timeout)
         else:
             return None, f"unsupported:{lang}"
 

@@ -412,7 +412,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
 
           let offset = 0
           if (offsetRaw !== null) {
-            const parsed = Number(offsetRaw)
+            const parsed = offsetRaw.trim().length > 0 ? Number(offsetRaw) : Number.NaN
             if (!Number.isInteger(parsed) || parsed < 0) {
               throw new Error(`Invalid query parameter "offset": "${offsetRaw}" (expected non-negative integer)`)
             }
@@ -420,7 +420,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           }
           let limit = 200
           if (limitRaw !== null) {
-            const parsed = Number(limitRaw)
+            const parsed = limitRaw.trim().length > 0 ? Number(limitRaw) : Number.NaN
             if (!Number.isInteger(parsed) || parsed < 1 || parsed > 2000) {
               throw new Error(`Invalid query parameter "limit": "${limitRaw}" (expected integer in 1..2000)`)
             }

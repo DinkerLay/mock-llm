@@ -1,23 +1,28 @@
 /**
- * High-Concurrency OpenAI/DeepSeek-Compatible Mock LLM Server (`@dinkerlay/mock-llm`).
+ * High-Concurrency Multi-Protocol Mock LLM Server (`@dinkerlay/mock-llm`).
+ *
+ * Supported LLM Wire Protocols (all sharing ONE canonical scenario/pacing/fault/cassette engine):
+ *   1. OpenAI / DeepSeek Chat Completions: `POST /v1/chat/completions`, `/chat/completions`, `GET /v1/models`
+ *   2. Anthropic / Claude Messages API:    `POST /v1/messages`, `/messages`, `POST /v1/messages/count_tokens`
+ *   3. OpenAI Responses API:               `POST /v1/responses`, `/responses` (stateless + `previous_response_id`)
+ *   4. Google Gemini Generative Language:  `POST /v1beta/models/:model:generateContent`,
+ *                                          `POST /v1beta/models/:model:streamGenerateContent` (`?alt=sse` & JSON array),
+ *                                          `POST /v1beta/models/:model:countTokens`, `GET /v1beta/models`
  *
  * Features:
- *   - Monotonic-clock token pacing (`tokPerSec`, default 200 tok/s) + TTFT jitter
- *   - Native DeepSeek `reasoning_content` + `content` + chunked `tool_calls` + exact `usage`
+ *   - Monotonic-clock token pacing (`tokPerSec`, default 200 tok/s) + TTFT jitter across all 4 protocols
+ *   - Native thinking/reasoning + text + tool-calling streaming & non-streaming + exact usage
  *   - Single unified multi-turn scenario engine across 8 selectable coding & non-coding categories
- *   - Record & Replay `.jsonl` cassette proxy mode (zero-cost offline replay of real LLM traces)
- *   - Seeded deterministic fault injection (429 / 503 / mid-stream drop)
- *   - Discovery & telemetry endpoints (`/health`, `/metrics`, `/v1/models`, `/v1/datasets`, `/v1/scenarios`, `/v1/scenarios/sample`)
+ *   - Record & Replay `.jsonl` cassette store (cross-protocol replay; OpenAI upstream record)
+ *   - Seeded deterministic fault injection (429 / 503 / mid-stream drop) in each protocol's native error schema
+ *   - Discovery & telemetry endpoints (`/health`, `/metrics`, `/v1/models`, `/v1beta/models`, `/v1/datasets`, `/v1/scenarios`, `/v1/scenarios/sample`)
  */
 
 import crypto from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
-import { performance } from 'node:perf_hooks'
 import {
   ALL_CATEGORIES,
   ALL_PROFILES,
-  type CategoryId,
-  type DatasetId,
   type MockLlmServerConfig,
 } from './types.js'
 import {
@@ -28,111 +33,36 @@ import {
 import {
   CassetteStore,
   computeRequestFingerprint,
-  extractMessageText,
   fetchUpstreamForRecord,
 } from './cassette.js'
+import {
+  adaptToolCallArgs,
+  ALL_PROTOCOLS,
+  anthropicMessagesCodec,
+  buildGeminiModelDescriptor,
+  CHARS_PER_TOKEN,
+  geminiCodec,
+  matchGeminiRoute,
+  openAiChatCodec,
+  openAiResponsesCodec,
+  parseAnthropicRequest,
+  parseGeminiRequest,
+  parseOpenAiChatRequest,
+  parseOpenAiResponsesRequest,
+  ProtocolValidationError,
+  resolveToolCallName,
+  ResponseHistoryStore,
+  type CanonicalCompletionPlan,
+  type CanonicalMessage,
+  type CanonicalRequest,
+  type CanonicalToolCall,
+  type ProtocolCodec,
+  type ProtocolErrorShape,
+  type ProtocolId,
+} from './protocols/index.js'
 
-interface ChatMessage {
-  role: string
-  content?: unknown
-  tool_calls?: Array<{
-    id?: string
-    type?: string
-    function?: { name?: string; arguments?: string }
-  }>
-  tool_call_id?: string
-}
+export { adaptToolCallArgs, resolveToolCallName }
 
-interface OpenAiToolDefinition {
-  type?: string
-  function?: {
-    name?: string
-    parameters?: {
-      properties?: Record<string, unknown>
-    }
-  }
-}
-
-interface ChatCompletionRequest {
-  model?: string
-  messages?: ChatMessage[]
-  tools?: OpenAiToolDefinition[]
-  stream?: boolean
-  max_tokens?: number
-  max_completion_tokens?: number
-  stream_options?: { include_usage?: boolean }
-}
-
-/**
- * Adapts canonical Claude Code / DSH tool arguments (`file_path`, `old_string`,
- * `new_string`, `command`, `path`) to match the exact JSON Schema properties
- * declared by the calling agent in `body.tools`, when provided.
- */
-export function adaptToolCallArgs(
-  toolName: string,
-  rawArgs: Readonly<Record<string, unknown>>,
-  requestTools?: readonly OpenAiToolDefinition[],
-): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...rawArgs }
-  if (!Array.isArray(requestTools) || requestTools.length === 0) return out
-
-  const match = requestTools.find((t) => t?.function?.name === toolName)
-  const props = match?.function?.parameters?.properties
-  if (!props || typeof props !== 'object') return out
-
-  const hasProp = (k: string) => Object.prototype.hasOwnProperty.call(props, k)
-
-  if (toolName === 'write' || toolName === 'read' || toolName === 'edit') {
-    if ('file_path' in out && hasProp('path') && !hasProp('file_path')) {
-      out.path = out.file_path
-      delete out.file_path
-    } else if ('path' in out && hasProp('file_path') && !hasProp('path')) {
-      out.file_path = out.path
-      delete out.path
-    }
-  }
-
-  if (toolName === 'edit') {
-    if ('old_string' in out && !hasProp('old_string')) {
-      if (hasProp('oldString')) {
-        out.oldString = out.old_string
-        delete out.old_string
-      } else if (hasProp('oldText')) {
-        out.oldText = out.old_string
-        delete out.old_string
-      }
-    }
-    if ('new_string' in out && !hasProp('new_string')) {
-      if (hasProp('newString')) {
-        out.newString = out.new_string
-        delete out.new_string
-      } else if (hasProp('newText')) {
-        out.newText = out.new_string
-        delete out.new_string
-      }
-    }
-  }
-
-  if (toolName === 'grep') {
-    if ('path' in out && hasProp('file_path') && !hasProp('path')) {
-      out.file_path = out.path
-      delete out.path
-    }
-  }
-
-  if (toolName === 'bash') {
-    if ('command' in out && hasProp('cmd') && !hasProp('command')) {
-      out.cmd = out.command
-      delete out.command
-    }
-  }
-
-  return out
-}
-
-const CHARS_PER_TOKEN = 4
-const TOKENS_PER_CHUNK = 4 // ~16 chars per SSE frame -> 20ms interval @ 200 tok/s
-const UNPACED_CHUNK_CHARS = 8_192
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024 // 8 MiB ceiling (supports 100k+ token long-context prompts safely)
 
 const MOCK_TAG_RE = /\[MOCK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([^|\]]+)\|(\d+)\]/
@@ -168,21 +98,22 @@ function matchPromptTag(text: string): ParsedTag | null {
   return null
 }
 
-function findLatestUserTag(messages: readonly ChatMessage[]): { tag: ParsedTag; userMsgIndex: number; promptText: string } | null {
+function findLatestUserTag(
+  messages: readonly CanonicalMessage[],
+): { tag: ParsedTag; userMsgIndex: number; promptText: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (!m || m.role !== 'user') continue
-    const txt = extractMessageText(m.content)
-    const parsed = matchPromptTag(txt)
-    if (parsed) return { tag: parsed, userMsgIndex: i, promptText: txt }
+    const parsed = matchPromptTag(m.content)
+    if (parsed) return { tag: parsed, userMsgIndex: i, promptText: m.content }
   }
   return null
 }
 
-function isAuxiliaryTitlePrompt(_body: ChatCompletionRequest, messages: readonly ChatMessage[]): boolean {
+function isAuxiliaryTitlePrompt(messages: readonly CanonicalMessage[]): boolean {
   const systemText = messages
     .filter((m) => m.role === 'system')
-    .map((m) => extractMessageText(m.content))
+    .map((m) => m.content)
     .join('\n')
   if (
     /create a concise title for an ai (coding-)?assistant session|generate a (concise |short )?session title/i.test(
@@ -193,17 +124,9 @@ function isAuxiliaryTitlePrompt(_body: ChatCompletionRequest, messages: readonly
   }
   const userText = messages
     .filter((m) => m.role === 'user')
-    .map((m) => extractMessageText(m.content))
+    .map((m) => m.content)
     .join('\n')
   return /^generate the session title from this json array/im.test(userText)
-}
-
-function estimateTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / CHARS_PER_TOKEN))
-}
-
-function sleep(ms: number): Promise<void> {
-  return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve()
 }
 
 function createMulberry32(seed: number): () => number {
@@ -242,7 +165,12 @@ function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_REQUEST_BYTES): Pr
       if (exceeded) return
       try {
         const raw = Buffer.concat(chunks).toString('utf8').trim()
-        resolve((raw ? JSON.parse(raw) : {}) as T)
+        const parsed: unknown = raw ? JSON.parse(raw) : {}
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new ProtocolValidationError('Request JSON body must be a JSON object', { code: 'invalid_json_object' }))
+          return
+        }
+        resolve(parsed as T)
       } catch (err) {
         reject(err)
       }
@@ -253,44 +181,64 @@ function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_REQUEST_BYTES): Pr
   })
 }
 
-function writeSse(res: ServerResponse, payload: unknown): boolean {
-  if (res.writableEnded || res.destroyed) return false
-  res.write(`data: ${JSON.stringify(payload)}\n\n`)
-  return true
+function generateCompletionId(protocol: ProtocolId): string {
+  const hex = crypto.randomBytes(8).toString('hex')
+  switch (protocol) {
+    case 'openai-chat':
+      return `chatcmpl-mock-${hex}`
+    case 'anthropic-messages':
+      return `msg_mock_${hex}`
+    case 'openai-responses':
+      return `resp_mock_${hex}`
+    case 'gemini':
+      return `resp_gemini_mock_${hex}`
+  }
 }
 
-function splitIntoChunks(text: string, chunkChars = CHARS_PER_TOKEN * TOKENS_PER_CHUNK): string[] {
-  if (!text) return []
-  const out: string[] = []
-  for (let i = 0; i < text.length; i += chunkChars) {
-    out.push(text.slice(i, i + chunkChars))
-  }
-  return out
-}
-
-class MonotonicTokenPacer {
-  private readonly startMs = performance.now()
-  private emittedTokens = 0
-
-  constructor(private readonly tokPerSec: number) {}
-
-  get tokensEmitted(): number {
-    return this.emittedTokens
-  }
-
-  get elapsedSec(): number {
-    return Math.max(0.001, (performance.now() - this.startMs) / 1000)
-  }
-
-  async pace(chunkText: string): Promise<void> {
-    const tok = Math.max(0.25, chunkText.length / CHARS_PER_TOKEN)
-    this.emittedTokens += tok
-    if (this.tokPerSec <= 0) return
-    const targetElapsedMs = (this.emittedTokens / this.tokPerSec) * 1000
-    const remainingMs = targetElapsedMs - (performance.now() - this.startMs)
-    if (remainingMs >= 2) {
-      await sleep(remainingMs)
+function estimateCanonicalPromptTokens(canonical: CanonicalRequest): number {
+  let chars = 0
+  for (const m of canonical.messages) {
+    chars += m.content.length
+    if (m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        chars += tc.name.length + tc.arguments.length
+      }
     }
+  }
+  if (canonical.tools.length > 0) {
+    chars += canonical.tools.length * 48
+  }
+  return Math.max(32, Math.round(chars / CHARS_PER_TOKEN))
+}
+
+function computeCanonicalFingerprint(canonical: CanonicalRequest): string {
+  return computeRequestFingerprint(
+    canonical.model,
+    canonical.messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
+      ...(m.toolCalls && m.toolCalls.length > 0
+        ? {
+            tool_calls: m.toolCalls.map((tc) => ({
+              function: { name: tc.name, arguments: tc.arguments },
+            })),
+          }
+        : {}),
+    })),
+  )
+}
+
+function getCodec(protocol: ProtocolId): ProtocolCodec {
+  switch (protocol) {
+    case 'openai-chat':
+      return openAiChatCodec
+    case 'anthropic-messages':
+      return anthropicMessagesCodec
+    case 'openai-responses':
+      return openAiResponsesCodec
+    case 'gemini':
+      return geminiCodec
   }
 }
 
@@ -306,12 +254,19 @@ export interface RunningMockLlmServer {
 export async function startMockLlmServer(config: MockLlmServerConfig): Promise<RunningMockLlmServer> {
   const catalog = new ScenarioCatalog(config.selection)
   const cassetteStore = config.cassette ? new CassetteStore(config.cassette.cassettePath) : null
+  const responseHistory = new ResponseHistoryStore()
   const faultRng = createMulberry32(config.faults?.seed ?? 1337)
   const rate429 = Math.max(0, Math.min(1, config.faults?.rate429 ?? 0))
   const rate503 = Math.max(0, Math.min(1, config.faults?.rate503 ?? 0))
   const rateMidstreamAbort = Math.max(0, Math.min(1, config.faults?.rateMidstreamAbort ?? 0))
 
   let requestsTotal = 0
+  const requestsByProtocol: Record<ProtocolId, number> = {
+    'openai-chat': 0,
+    'anthropic-messages': 0,
+    'openai-responses': 0,
+    gemini: 0,
+  }
   let activeStreams = 0
   let peakActiveStreams = 0
   let toolCallsEmitted = 0
@@ -345,6 +300,358 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     }
   }
 
+  const commitResponseChainIfApplicable = (
+    canonical: CanonicalRequest,
+    completionId: string,
+    plan: CanonicalCompletionPlan,
+    stats: { aborted: boolean; clientDisconnected: boolean },
+  ) => {
+    if (canonical.protocol !== 'openai-responses' || stats.aborted || stats.clientDisconnected) return
+    const assistantMsg: CanonicalMessage = {
+      role: 'assistant',
+      content: plan.content,
+      ...(plan.toolCalls && plan.toolCalls.length > 0 ? { toolCalls: plan.toolCalls } : {}),
+    }
+    const baseHistory = canonical.chainHistoryBase ?? canonical.messages
+    responseHistory.set(completionId, [...baseHistory, assistantMsg])
+  }
+
+  /**
+   * Single Source of Truth Inference Handler shared across ALL 4 wire protocols.
+   */
+  const handleCanonicalInference = async (
+    res: ServerResponse,
+    canonical: CanonicalRequest,
+    codec: ProtocolCodec,
+  ): Promise<void> => {
+    requestsTotal++
+    requestsByProtocol[canonical.protocol]++
+
+    const completionId = generateCompletionId(canonical.protocol)
+    const created = Math.floor(Date.now() / 1000)
+    const promptTokens = estimateCanonicalPromptTokens(canonical)
+
+    // 1. Fast-path auxiliary session auto-titling
+    if (isAuxiliaryTitlePrompt(canonical.messages)) {
+      const plan: CanonicalCompletionPlan = {
+        id: completionId,
+        created,
+        model: canonical.model,
+        stream: canonical.stream,
+        reasoning: '',
+        content: 'Mock LLM Benchmark Session',
+        paceArgs: true,
+        promptTokens,
+        ttftMs: 15,
+        tokPerSec: 1000,
+        abortMidstream: false,
+        meta: canonical.meta,
+      }
+      const stats = await codec.sendCompletion(res, plan)
+      commitResponseChainIfApplicable(canonical, completionId, plan, stats)
+      recordStreamCompletion(plan.promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, false)
+      return
+    }
+
+    // 2. Deterministic Fault Injection (429 / 503) in native protocol error envelope
+    if (rate429 > 0 || rate503 > 0) {
+      const r = faultRng()
+      if (r < rate429) {
+        injected429Count++
+        codec.sendError(res, {
+          status: 429,
+          type: 'rate_limit_error',
+          code: 'rate_limit_exceeded',
+          message: 'Injected rate limit fault by mock-llm',
+          retryAfterSec: 1,
+        })
+        return
+      }
+      if (r < rate429 + rate503) {
+        injected503Count++
+        codec.sendError(res, {
+          status: 503,
+          type: 'overloaded_error',
+          code: 'server_overloaded',
+          message: 'Injected transient upstream 503 fault by mock-llm',
+          retryAfterSec: 1,
+        })
+        return
+      }
+    }
+
+    const shouldAbortMidstream = canonical.stream && rateMidstreamAbort > 0 && faultRng() < rateMidstreamAbort
+
+    // 3. Cross-Protocol Record & Replay Cassette Lookup
+    const fingerprint = cassetteStore ? computeCanonicalFingerprint(canonical) : ''
+    if (cassetteStore) {
+      const cached = cassetteStore.lookup(fingerprint)
+      if (cached) {
+        activeStreams++
+        peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
+        try {
+          const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
+          const cachedToolCalls: CanonicalToolCall[] | undefined = cached.response.tool_calls?.map((tc) => ({
+            id: tc.id,
+            name: tc.function.name,
+            arguments: tc.function.arguments,
+          }))
+          const plan: CanonicalCompletionPlan = {
+            id: completionId,
+            created,
+            model: canonical.model,
+            stream: canonical.stream,
+            reasoning: cached.response.reasoning_content ?? '',
+            content: cached.response.content ?? '',
+            toolCalls: cachedToolCalls,
+            paceArgs: true,
+            promptTokens: cached.response.usage?.prompt_tokens ?? promptTokens,
+            ttftMs: ttft,
+            tokPerSec: config.tokPerSec,
+            abortMidstream: shouldAbortMidstream,
+            meta: canonical.meta,
+          }
+          const stats = await codec.sendCompletion(res, plan)
+          if (stats.aborted) injectedMidstreamAbortCount++
+          if (cachedToolCalls?.length) toolCallsEmitted += cachedToolCalls.length
+          commitResponseChainIfApplicable(canonical, completionId, plan, stats)
+          recordStreamCompletion(
+            plan.promptTokens,
+            stats.completionTokens,
+            stats.pacedTokens,
+            stats.streamSec,
+            canonical.stream && !stats.aborted && !stats.clientDisconnected,
+          )
+        } finally {
+          activeStreams = Math.max(0, activeStreams - 1)
+        }
+        return
+      }
+    }
+
+    const foundTag = findLatestUserTag(canonical.messages)
+
+    // 4. Record mode upstream proxy (OpenAI Chat Completions upstream capture -> replays on all 4 protocols)
+    if (cassetteStore && config.cassette?.recordUpstreamUrl && !foundTag) {
+      if (canonical.protocol !== 'openai-chat') {
+        codec.sendError(res, {
+          status: 400,
+          type: 'invalid_request_error',
+          code: 'record_upstream_openai_only',
+          message:
+            'Upstream cassette recording (--record-upstream) currently supports OpenAI Chat Completions (/v1/chat/completions). Recorded cassettes replay across all 4 protocols.',
+        })
+        return
+      }
+      activeStreams++
+      peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
+      try {
+        const upstream = await fetchUpstreamForRecord({
+          upstreamBaseUrl: config.cassette.recordUpstreamUrl,
+          apiKey: config.cassette.recordApiKey,
+          requestBody: canonical.rawBody,
+        })
+        const lastUser = [...canonical.messages].reverse().find((m) => m.role === 'user')
+        await cassetteStore.append({
+          schemaVersion: 1,
+          recordedAt: new Date().toISOString(),
+          fingerprint,
+          model: canonical.model,
+          messageCount: canonical.messages.length,
+          lastUserPreview: (lastUser?.content ?? '').slice(0, 140),
+          response: upstream,
+        })
+        const upstreamToolCalls: CanonicalToolCall[] | undefined = upstream.tool_calls?.map((tc) => ({
+          id: tc.id,
+          name: tc.function.name,
+          arguments: tc.function.arguments,
+        }))
+        const plan: CanonicalCompletionPlan = {
+          id: completionId,
+          created,
+          model: canonical.model,
+          stream: canonical.stream,
+          reasoning: upstream.reasoning_content ?? '',
+          content: upstream.content ?? '',
+          toolCalls: upstreamToolCalls,
+          paceArgs: true,
+          promptTokens: upstream.usage?.prompt_tokens ?? promptTokens,
+          ttftMs: 0,
+          tokPerSec: config.tokPerSec,
+          abortMidstream: false,
+          meta: canonical.meta,
+        }
+        const stats = await codec.sendCompletion(res, plan)
+        if (upstreamToolCalls?.length) toolCallsEmitted += upstreamToolCalls.length
+        recordStreamCompletion(
+          plan.promptTokens,
+          stats.completionTokens,
+          stats.pacedTokens,
+          stats.streamSec,
+          canonical.stream && !stats.aborted && !stats.clientDisconnected,
+        )
+      } finally {
+        activeStreams = Math.max(0, activeStreams - 1)
+      }
+      return
+    }
+
+    // 5. Freeform human interactive prompt (without benchmark scenario tag)
+    if (!foundTag) {
+      const lastUser = [...canonical.messages].reverse().find((m) => m.role === 'user')
+      const userPrompt = (lastUser?.content ?? '').trim().slice(0, 240)
+      activeStreams++
+      peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
+      try {
+        const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
+        const plan: CanonicalCompletionPlan = {
+          id: completionId,
+          created,
+          model: canonical.model,
+          stream: canonical.stream,
+          reasoning: `Analyzing interactive prompt ("${userPrompt || 'hello'}") over ${canonical.protocol} and streaming a concise summary at ${config.tokPerSec} tok/s.`,
+          content:
+            `Hello from **@dinkerlay/mock-llm** (model \`${config.modelId}\`, protocol \`${canonical.protocol}\`, streaming at **${config.tokPerSec} tok/s**).\n\n` +
+            `- **Profile**: \`${catalog.profile}\` (**${catalog.scenarios.length}** enabled multi-turn scenarios across **${ALL_CATEGORIES.filter((c) => (catalog.byCategory.get(c)?.length ?? 0) > 0).length}** categories)\n` +
+            `- **Prompt Received**: ${userPrompt || '(empty)'}\n` +
+            `- **Inspect Datasets**: \`GET /v1/datasets\` | **Sample Plans**: \`POST /v1/scenarios/sample\``,
+          paceArgs: true,
+          promptTokens,
+          ttftMs: ttft,
+          tokPerSec: config.tokPerSec,
+          abortMidstream: shouldAbortMidstream,
+          meta: canonical.meta,
+        }
+        const stats = await codec.sendCompletion(res, plan)
+        if (stats.aborted) injectedMidstreamAbortCount++
+        commitResponseChainIfApplicable(canonical, completionId, plan, stats)
+        recordStreamCompletion(
+          plan.promptTokens,
+          stats.completionTokens,
+          stats.pacedTokens,
+          stats.streamSec,
+          canonical.stream && !stats.aborted && !stats.clientDisconnected,
+        )
+      } finally {
+        activeStreams = Math.max(0, activeStreams - 1)
+      }
+      return
+    }
+
+    // 6. Unified Multi-Turn Benchmark Scenario Replay
+    const { tag, userMsgIndex, promptText } = foundTag
+    const scenario = catalog.getScenario(tag.scenarioId)
+    if (!scenario) {
+      codec.sendError(res, {
+        status: 404,
+        type: 'not_found_error',
+        code: 'scenario_not_found',
+        message: `Unknown or disabled scenario "${tag.scenarioId}". Inspect enabled scenarios at GET /v1/scenarios.`,
+      })
+      return
+    }
+    if (tag.turnIdx >= scenario.turns.length) {
+      codec.sendError(res, {
+        status: 400,
+        type: 'invalid_request_error',
+        code: 'turn_out_of_range',
+        message: `Turn index ${tag.turnIdx} out of range for scenario "${scenario.id}" (turns=${scenario.turns.length}).`,
+      })
+      return
+    }
+
+    const turn = scenario.turns[tag.turnIdx]!
+    const steps = turn.buildSteps(tag.runId, tag.userTag)
+    uniqueScenariosSeen.add(scenario.id)
+    uniqueDatasetsSeen.add(scenario.datasetId)
+    uniqueCategoriesSeen.add(scenario.category)
+
+    const toolMessages = canonical.messages.slice(userMsgIndex + 1).filter((m) => m.role === 'tool')
+    const stepIdx = toolMessages.length
+    const prevToolSnippet =
+      toolMessages.length > 0
+        ? (toolMessages[toolMessages.length - 1]?.content ?? '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 160)
+        : ''
+
+    activeStreams++
+    peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
+    try {
+      const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
+      if (stepIdx < steps.length) {
+        const step = steps[stepIdx]!
+        const callId = `call_${tag.runId}_t${tag.turnIdx}_${stepIdx}`
+        const resolvedToolName = resolveToolCallName(step.toolName, canonical.tools)
+        const adaptedArgs = adaptToolCallArgs(step.toolName, step.args, canonical.tools)
+        const argsJson = JSON.stringify(adaptedArgs)
+        const groundedReasoning = prevToolSnippet
+          ? `Observed prior tool output: "${prevToolSnippet}". ${step.reasoning}`
+          : step.reasoning
+        toolCallsEmitted++
+        const plan: CanonicalCompletionPlan = {
+          id: completionId,
+          created,
+          model: canonical.model,
+          stream: canonical.stream,
+          reasoning: groundedReasoning,
+          content: step.assistantLead,
+          toolCalls: [{ id: callId, name: resolvedToolName, arguments: argsJson }],
+          paceArgs: step.paceArgs !== false,
+          promptTokens,
+          ttftMs: ttft,
+          tokPerSec: config.tokPerSec,
+          abortMidstream: shouldAbortMidstream,
+          meta: canonical.meta,
+        }
+        const stats = await codec.sendCompletion(res, plan)
+        if (stats.aborted) injectedMidstreamAbortCount++
+        commitResponseChainIfApplicable(canonical, completionId, plan, stats)
+        recordStreamCompletion(
+          plan.promptTokens,
+          stats.completionTokens,
+          stats.pacedTokens,
+          stats.streamSec,
+          canonical.stream && !stats.aborted && !stats.clientDisconnected,
+        )
+      } else {
+        const allToolText = toolMessages.map((m) => m.content).join('\n')
+        const verification = turn.verifyToolOutputs(tag.runId, allToolText, promptText)
+        if (verification.passed) verifiedPassCount++
+        else verifiedFailCount++
+
+        const finalResp = turn.buildFinalResponse(tag.runId, verification)
+        const plan: CanonicalCompletionPlan = {
+          id: completionId,
+          created,
+          model: canonical.model,
+          stream: canonical.stream,
+          reasoning: finalResp.reasoning,
+          content: finalResp.content,
+          paceArgs: true,
+          promptTokens,
+          ttftMs: ttft,
+          tokPerSec: config.tokPerSec,
+          abortMidstream: shouldAbortMidstream,
+          meta: canonical.meta,
+        }
+        const stats = await codec.sendCompletion(res, plan)
+        if (stats.aborted) injectedMidstreamAbortCount++
+        commitResponseChainIfApplicable(canonical, completionId, plan, stats)
+        recordStreamCompletion(
+          plan.promptTokens,
+          stats.completionTokens,
+          stats.pacedTokens,
+          stats.streamSec,
+          canonical.stream && !stats.aborted && !stats.clientDisconnected,
+        )
+      }
+    } finally {
+      activeStreams = Math.max(0, activeStreams - 1)
+    }
+  }
+
   const buildHealthPayload = () => {
     const avgTokPerSec =
       totalStreamSec > 0 ? Math.round((totalPacedTokens / totalStreamSec) * 10) / 10 : config.tokPerSec
@@ -359,8 +666,9 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     return {
       ok: true,
       service: 'mock-llm',
-      version: '0.1.0',
+      version: '0.2.0',
       model: config.modelId,
+      supportedProtocols: [...ALL_PROTOCOLS],
       profile: catalog.profile,
       loadedScenariosTotal: catalog.scenarios.length,
       scenariosByCategory,
@@ -371,8 +679,10 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       actualAvgTokPerSec: avgTokPerSec,
       pacedStreamsCompleted,
       requestsTotal,
+      requestsByProtocol: { ...requestsByProtocol },
       activeStreams,
       peakActiveStreams,
+      responsesChainCacheSize: responseHistory.size,
       totalPromptTokens,
       totalCompletionTokens,
       totalPacedTokens,
@@ -398,6 +708,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
 
   const server = http.createServer((req, res) => {
     void (async () => {
+      let activeCodec: ProtocolCodec | null = null
       try {
         const url = new URL(req.url ?? '/', 'http://localhost')
         const pathname = url.pathname
@@ -414,10 +725,15 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         if (pathname === '/metrics' && method === 'GET') {
           const h = buildHealthPayload()
           const lines = [
-            '# HELP mock_llm_requests_total Total chat completion requests handled',
+            '# HELP mock_llm_requests_total Total inference requests handled across all protocols',
             '# TYPE mock_llm_requests_total counter',
             `mock_llm_requests_total ${h.requestsTotal}`,
-            '# HELP mock_llm_active_streams Currently active SSE streams',
+            '# HELP mock_llm_protocol_requests_total Total inference requests handled per wire protocol',
+            '# TYPE mock_llm_protocol_requests_total counter',
+            ...ALL_PROTOCOLS.map(
+              (proto) => `mock_llm_protocol_requests_total{protocol="${proto}"} ${h.requestsByProtocol[proto]}`,
+            ),
+            '# HELP mock_llm_active_streams Currently active streaming responses',
             '# TYPE mock_llm_active_streams gauge',
             `mock_llm_active_streams ${h.activeStreams}`,
             '# HELP mock_llm_actual_tok_per_sec Observed per-stream completion speed',
@@ -436,7 +752,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           return
         }
 
-        // 3. OpenAI Models Discovery
+        // 3. OpenAI & Anthropic Compatible Models Discovery (`GET /v1/models`, `GET /models`, `GET /v1/models/:model`)
         if ((pathname === '/v1/models' || pathname === '/models') && method === 'GET') {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(
@@ -446,10 +762,45 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                 {
                   id: config.modelId,
                   object: 'model',
+                  type: 'model',
+                  display_name: config.modelId,
                   created: 1767000000,
+                  created_at: '2026-01-01T00:00:00Z',
                   owned_by: 'dinkerlay-mock-llm',
                 },
               ],
+              first_id: config.modelId,
+              last_id: config.modelId,
+              has_more: false,
+            }),
+          )
+          return
+        }
+        const singleModelMatch = /^\/(?:v1\/)?models\/([^/:]+)$/.exec(pathname)
+        if (singleModelMatch && method === 'GET') {
+          activeCodec = openAiChatCodec
+          let decodedModel: string
+          try {
+            decodedModel = decodeURIComponent(singleModelMatch[1]!).trim()
+          } catch {
+            throw new ProtocolValidationError(`Malformed model identifier "${singleModelMatch[1]}"`, {
+              status: 400,
+              code: 'invalid_model',
+            })
+          }
+          if (!decodedModel) {
+            throw new ProtocolValidationError('Empty model identifier', { status: 400, code: 'invalid_model' })
+          }
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(
+            JSON.stringify({
+              id: decodedModel,
+              object: 'model',
+              type: 'model',
+              display_name: decodedModel,
+              created: 1767000000,
+              created_at: '2026-01-01T00:00:00Z',
+              owned_by: 'dinkerlay-mock-llm',
             }),
           )
           return
@@ -463,6 +814,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
               profile: catalog.profile,
               availableProfiles: ALL_PROFILES,
               availableCategories: ALL_CATEGORIES,
+              supportedProtocols: [...ALL_PROTOCOLS],
               effectiveCategoryWeights: catalog.effectiveWeights,
               totalLoadedScenarios: catalog.scenarios.length,
               datasets: catalog.datasetStatuses.map((s) => ({
@@ -573,308 +925,130 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           return
         }
 
-        // 7. OpenAI / DeepSeek Chat Completions Endpoint
+        // 7A. Protocol 1: OpenAI / DeepSeek Chat Completions
         if ((pathname === '/v1/chat/completions' || pathname === '/chat/completions') && method === 'POST') {
-          requestsTotal++
-          const body = await readJsonBody<ChatCompletionRequest>(req)
-          const messages = Array.isArray(body.messages) ? body.messages : []
-          const model = body.model || config.modelId
-          const stream = body.stream === true
-          const completionId = `chatcmpl-mock-${crypto.randomBytes(8).toString('hex')}`
-          const created = Math.floor(Date.now() / 1000)
-
-          const promptChars = messages.reduce((sum, m) => sum + extractMessageText(m.content).length, 0)
-          const promptTokens = Math.max(32, Math.round(promptChars / CHARS_PER_TOKEN))
-
-          // 7a. Fast-path auxiliary session auto-titling (requires explicit titling prompt signature)
-          if (isAuxiliaryTitlePrompt(body, messages)) {
-            const stats = await sendCompletion({
-              res,
-              stream,
-              completionId,
-              created,
-              model,
-              reasoning: '',
-              content: 'Mock LLM Benchmark Session',
-              promptTokens,
-              ttftMs: 15,
-              tokPerSec: 1000,
-              abortMidstream: false,
-            })
-            recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, false)
-            return
-          }
-
-          // 7b. Deterministic Fault Injection (429 / 503)
-          if (rate429 > 0 || rate503 > 0) {
-            const r = faultRng()
-            if (r < rate429) {
-              injected429Count++
-              res.writeHead(429, {
-                'content-type': 'application/json; charset=utf-8',
-                'retry-after': '1',
-              })
-              res.end(
-                JSON.stringify({
-                  error: {
-                    message: 'Injected rate limit fault by mock-llm',
-                    type: 'rate_limit_error',
-                    code: 'rate_limit_exceeded',
-                  },
-                }),
-              )
-              return
-            }
-            if (r < rate429 + rate503) {
-              injected503Count++
-              res.writeHead(503, {
-                'content-type': 'application/json; charset=utf-8',
-                'retry-after': '1',
-              })
-              res.end(
-                JSON.stringify({
-                  error: {
-                    message: 'Injected transient upstream 503 fault by mock-llm',
-                    type: 'server_error',
-                    code: 'server_overloaded',
-                  },
-                }),
-              )
-              return
-            }
-          }
-
-          const shouldAbortMidstream = stream && rateMidstreamAbort > 0 && faultRng() < rateMidstreamAbort
-
-          // 7c. Record & Replay Cassette Lookup
-          const fingerprint = cassetteStore ? computeRequestFingerprint(model, messages) : ''
-          if (cassetteStore) {
-            const cached = cassetteStore.lookup(fingerprint)
-            if (cached) {
-              activeStreams++
-              peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
-              try {
-                const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
-                const stats = await sendCompletion({
-                  res,
-                  stream,
-                  completionId,
-                  created,
-                  model,
-                  reasoning: cached.response.reasoning_content ?? '',
-                  content: cached.response.content ?? '',
-                  toolCalls: cached.response.tool_calls,
-                  paceArgs: true,
-                  promptTokens: cached.response.usage?.prompt_tokens ?? promptTokens,
-                  ttftMs: ttft,
-                  tokPerSec: config.tokPerSec,
-                  abortMidstream: shouldAbortMidstream,
-                })
-                if (stats.aborted) injectedMidstreamAbortCount++
-                if (cached.response.tool_calls?.length) toolCallsEmitted += cached.response.tool_calls.length
-                recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
-              } finally {
-                activeStreams = Math.max(0, activeStreams - 1)
-              }
-              return
-            }
-          }
-
-          const foundTag = findLatestUserTag(messages)
-
-          // 7d. Record mode upstream proxy (when cassette enabled + recordUpstreamUrl configured + not a built-in tag)
-          if (cassetteStore && config.cassette?.recordUpstreamUrl && !foundTag) {
-            activeStreams++
-            peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
-            try {
-              const upstream = await fetchUpstreamForRecord({
-                upstreamBaseUrl: config.cassette.recordUpstreamUrl,
-                apiKey: config.cassette.recordApiKey,
-                requestBody: body as unknown as Record<string, unknown>,
-              })
-              const lastUser = [...messages].reverse().find((m) => m.role === 'user')
-              await cassetteStore.append({
-                schemaVersion: 1,
-                recordedAt: new Date().toISOString(),
-                fingerprint,
-                model,
-                messageCount: messages.length,
-                lastUserPreview: extractMessageText(lastUser?.content).slice(0, 140),
-                response: upstream,
-              })
-              const stats = await sendCompletion({
-                res,
-                stream,
-                completionId,
-                created,
-                model,
-                reasoning: upstream.reasoning_content ?? '',
-                content: upstream.content ?? '',
-                toolCalls: upstream.tool_calls,
-                paceArgs: true,
-                promptTokens: upstream.usage?.prompt_tokens ?? promptTokens,
-                ttftMs: 0,
-                tokPerSec: config.tokPerSec,
-                abortMidstream: false,
-              })
-              if (upstream.tool_calls?.length) toolCallsEmitted += upstream.tool_calls.length
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
-            } finally {
-              activeStreams = Math.max(0, activeStreams - 1)
-            }
-            return
-          }
-
-          // 7e. Freeform human interactive prompt (Web UI chat without scenario tag)
-          if (!foundTag) {
-            const lastUser = [...messages].reverse().find((m) => m.role === 'user')
-            const userPrompt = extractMessageText(lastUser?.content).trim().slice(0, 240)
-            activeStreams++
-            peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
-            try {
-              const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
-              const stats = await sendCompletion({
-                res,
-                stream,
-                completionId,
-                created,
-                model,
-                reasoning: `Analyzing interactive prompt ("${userPrompt || 'hello'}") and streaming a concise summary at ${config.tokPerSec} tok/s.`,
-                content:
-                  `Hello from **@dinkerlay/mock-llm** (model \`${config.modelId}\`, streaming at **${config.tokPerSec} tok/s**).\n\n` +
-                  `- **Profile**: \`${catalog.profile}\` (**${catalog.scenarios.length}** enabled multi-turn scenarios across **${ALL_CATEGORIES.filter((c) => (catalog.byCategory.get(c)?.length ?? 0) > 0).length}** categories)\n` +
-                  `- **Prompt Received**: ${userPrompt || '(empty)'}\n` +
-                  `- **Inspect Datasets**: \`GET /v1/datasets\` | **Sample Plans**: \`POST /v1/scenarios/sample\``,
-                promptTokens,
-                ttftMs: ttft,
-                tokPerSec: config.tokPerSec,
-                abortMidstream: shouldAbortMidstream,
-              })
-              if (stats.aborted) injectedMidstreamAbortCount++
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
-            } finally {
-              activeStreams = Math.max(0, activeStreams - 1)
-            }
-            return
-          }
-
-          // 7f. Unified Multi-Turn Benchmark Scenario Replay
-          const { tag, userMsgIndex, promptText } = foundTag
-          const scenario = catalog.getScenario(tag.scenarioId)
-          if (!scenario) {
-            res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
-            res.end(
-              JSON.stringify({
-                error: {
-                  message: `Unknown or disabled scenario "${tag.scenarioId}". Inspect enabled scenarios at GET /v1/scenarios.`,
-                  type: 'invalid_request_error',
-                  code: 'scenario_not_found',
-                },
-              }),
-            )
-            return
-          }
-          if (tag.turnIdx >= scenario.turns.length) {
-            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-            res.end(
-              JSON.stringify({
-                error: {
-                  message: `Turn index ${tag.turnIdx} out of range for scenario "${scenario.id}" (turns=${scenario.turns.length}).`,
-                  type: 'invalid_request_error',
-                  code: 'turn_out_of_range',
-                },
-              }),
-            )
-            return
-          }
-
-          const turn = scenario.turns[tag.turnIdx]!
-          const steps = turn.buildSteps(tag.runId, tag.userTag)
-          uniqueScenariosSeen.add(scenario.id)
-          uniqueDatasetsSeen.add(scenario.datasetId)
-          uniqueCategoriesSeen.add(scenario.category)
-
-          const toolMessages = messages.slice(userMsgIndex + 1).filter((m) => m.role === 'tool')
-          const stepIdx = toolMessages.length
-          const prevToolSnippet =
-            toolMessages.length > 0
-              ? extractMessageText(toolMessages[toolMessages.length - 1]?.content)
-                  .replace(/\s+/g, ' ')
-                  .trim()
-                  .slice(0, 160)
-              : ''
-
-          activeStreams++
-          peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
-          try {
-            const ttft = Math.round(config.ttftMs * (0.75 + Math.random() * 0.5))
-            if (stepIdx < steps.length) {
-              const step = steps[stepIdx]!
-              const callId = `call_${tag.runId}_t${tag.turnIdx}_${stepIdx}`
-              const adaptedArgs = adaptToolCallArgs(step.toolName, step.args, body.tools)
-              const argsJson = JSON.stringify(adaptedArgs)
-              const groundedReasoning = prevToolSnippet
-                ? `Observed prior tool output: "${prevToolSnippet}". ${step.reasoning}`
-                : step.reasoning
-              toolCallsEmitted++
-              const stats = await sendCompletion({
-                res,
-                stream,
-                completionId,
-                created,
-                model,
-                reasoning: groundedReasoning,
-                content: step.assistantLead,
-                toolCalls: [{ id: callId, type: 'function', function: { name: step.toolName, arguments: argsJson } }],
-                paceArgs: step.paceArgs !== false,
-                promptTokens,
-                ttftMs: ttft,
-                tokPerSec: config.tokPerSec,
-                abortMidstream: shouldAbortMidstream,
-              })
-              if (stats.aborted) injectedMidstreamAbortCount++
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
-            } else {
-              const allToolText = toolMessages.map((m) => extractMessageText(m.content)).join('\n')
-              const verification = turn.verifyToolOutputs(tag.runId, allToolText, promptText)
-              if (verification.passed) verifiedPassCount++
-              else verifiedFailCount++
-
-              const finalResp = turn.buildFinalResponse(tag.runId, verification)
-              const stats = await sendCompletion({
-                res,
-                stream,
-                completionId,
-                created,
-                model,
-                reasoning: finalResp.reasoning,
-                content: finalResp.content,
-                promptTokens,
-                ttftMs: ttft,
-                tokPerSec: config.tokPerSec,
-                abortMidstream: shouldAbortMidstream,
-              })
-              if (stats.aborted) injectedMidstreamAbortCount++
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, stream)
-            }
-          } finally {
-            activeStreams = Math.max(0, activeStreams - 1)
-          }
+          activeCodec = openAiChatCodec
+          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const canonical = parseOpenAiChatRequest(rawBody, config.modelId)
+          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
           return
         }
 
+        // 7B. Protocol 2: Anthropic / Claude Messages API (+ count_tokens)
+        if ((pathname === '/v1/messages/count_tokens' || pathname === '/messages/count_tokens') && method === 'POST') {
+          activeCodec = anthropicMessagesCodec
+          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const canonical = parseAnthropicRequest(rawBody, config.modelId)
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ input_tokens: estimateCanonicalPromptTokens(canonical) }))
+          return
+        }
+        if ((pathname === '/v1/messages' || pathname === '/messages') && method === 'POST') {
+          activeCodec = anthropicMessagesCodec
+          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const canonical = parseAnthropicRequest(rawBody, config.modelId)
+          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          return
+        }
+
+        // 7C. Protocol 3: OpenAI Responses API
+        if ((pathname === '/v1/responses' || pathname === '/responses') && method === 'POST') {
+          activeCodec = openAiResponsesCodec
+          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const canonical = parseOpenAiResponsesRequest(rawBody, config.modelId, responseHistory)
+          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          return
+        }
+
+        // 7D. Protocol 4: Google Gemini Generative Language API
+        if (pathname.startsWith('/v1beta/models') || (method === 'POST' && pathname.startsWith('/v1/models/'))) {
+          activeCodec = geminiCodec
+        }
+        const geminiMatch = matchGeminiRoute(pathname, method)
+        if (geminiMatch) {
+          activeCodec = geminiCodec
+          if (geminiMatch.kind === 'list-models') {
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ models: [buildGeminiModelDescriptor(config.modelId)] }))
+            return
+          }
+          if (geminiMatch.kind === 'get-model') {
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify(buildGeminiModelDescriptor(geminiMatch.model)))
+            return
+          }
+          if (geminiMatch.kind === 'countTokens') {
+            const rawBody = await readJsonBody<Record<string, unknown>>(req)
+            const canonical = parseGeminiRequest({
+              rawBody,
+              model: geminiMatch.model,
+              stream: false,
+              altParam: url.searchParams.get('alt'),
+              defaultModel: config.modelId,
+            })
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ totalTokens: estimateCanonicalPromptTokens(canonical) }))
+            return
+          }
+          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const canonical = parseGeminiRequest({
+            rawBody,
+            model: geminiMatch.model,
+            stream: geminiMatch.kind === 'streamGenerateContent',
+            altParam: url.searchParams.get('alt'),
+            defaultModel: config.modelId,
+          })
+          await handleCanonicalInference(res, canonical, getCodec(canonical.protocol))
+          return
+        }
+
+        if (activeCodec) {
+          activeCodec.sendError(res, {
+            status: 404,
+            type: 'not_found_error',
+            code: 'not_found',
+            message: `Not found: ${method} ${pathname}`,
+          })
+          return
+        }
         res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ error: `Not found: ${method} ${pathname}` }))
       } catch (err) {
-        const status =
+        const errorShape: ProtocolErrorShape =
           err instanceof PayloadTooLargeError
-            ? 413
-            : err instanceof SyntaxError || (err instanceof Error && /Unknown|Invalid|No enabled scenarios/.test(err.message))
-              ? 400
-              : 500
-        if (!res.headersSent) {
-          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+            ? {
+                status: 413,
+                type: 'invalid_request_error',
+                code: 'payload_too_large',
+                message: err.message,
+              }
+            : err instanceof ProtocolValidationError
+              ? {
+                  status: err.status,
+                  type: err.status === 404 ? 'not_found_error' : 'invalid_request_error',
+                  code: err.code,
+                  message: err.message,
+                }
+              : err instanceof SyntaxError ||
+                  (err instanceof Error && /Unknown|Invalid|No enabled scenarios/.test(err.message))
+                ? {
+                    status: 400,
+                    type: 'invalid_request_error',
+                    code: 'invalid_request',
+                    message: err instanceof Error ? err.message : String(err),
+                  }
+                : {
+                    status: 500,
+                    type: 'api_error',
+                    code: 'internal_error',
+                    message: err instanceof Error ? err.message : String(err),
+                  }
+
+        if (activeCodec) {
+          activeCodec.sendError(res, errorShape)
+        } else if (!res.headersSent) {
+          res.writeHead(errorShape.status, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: errorShape.message }))
         } else if (!res.writableEnded) {
           res.end()
         }
@@ -902,227 +1076,4 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       })
     },
   }
-}
-
-async function sendCompletion(p: {
-  res: ServerResponse
-  stream: boolean
-  completionId: string
-  created: number
-  model: string
-  reasoning: string
-  content: string
-  toolCalls?: ReadonlyArray<{
-    readonly id: string
-    readonly type: 'function'
-    readonly function: { readonly name: string; readonly arguments: string }
-  }>
-  paceArgs?: boolean
-  promptTokens: number
-  ttftMs: number
-  tokPerSec: number
-  abortMidstream: boolean
-}): Promise<{ completionTokens: number; pacedTokens: number; streamSec: number; aborted: boolean }> {
-  const hasTools = Array.isArray(p.toolCalls) && p.toolCalls.length > 0
-  const finishReason = hasTools ? 'tool_calls' : 'stop'
-  const paceArgs = p.paceArgs !== false
-
-  const toolArgsLen = hasTools
-    ? p.toolCalls!.reduce((acc, tc) => acc + tc.function.arguments.length + tc.function.name.length, 0)
-    : 0
-  const estTotal =
-    (p.reasoning ? estimateTokens(p.reasoning) : 0) +
-    (p.content ? estimateTokens(p.content) : 0) +
-    (toolArgsLen > 0 ? Math.ceil(toolArgsLen / CHARS_PER_TOKEN) + 8 : 0)
-  const completionTokens = Math.max(1, estTotal)
-
-  if (p.ttftMs > 0) await sleep(p.ttftMs)
-
-  if (!p.stream) {
-    p.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-    p.res.end(
-      JSON.stringify({
-        id: p.completionId,
-        object: 'chat.completion',
-        created: p.created,
-        model: p.model,
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: 'assistant',
-              ...(p.reasoning ? { reasoning_content: p.reasoning } : {}),
-              content: p.content || (hasTools ? null : ''),
-              ...(hasTools ? { tool_calls: p.toolCalls } : {}),
-            },
-            finish_reason: finishReason,
-          },
-        ],
-        usage: {
-          prompt_tokens: p.promptTokens,
-          completion_tokens: completionTokens,
-          total_tokens: p.promptTokens + completionTokens,
-        },
-      }),
-    )
-    return { completionTokens, pacedTokens: 0, streamSec: 0, aborted: false }
-  }
-
-  p.res.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache, no-transform',
-    connection: 'keep-alive',
-    'x-accel-buffering': 'no',
-  })
-
-  const pacer = new MonotonicTokenPacer(p.tokPerSec)
-  let sentRole = false
-  let framesEmitted = 0
-
-  const maybeAbort = (): boolean => {
-    if (p.abortMidstream && framesEmitted >= 2) {
-      p.res.destroy(new Error('Injected mid-stream abort by mock-llm'))
-      return true
-    }
-    return false
-  }
-
-  // 1. Stream reasoning_content
-  for (const chunk of splitIntoChunks(p.reasoning)) {
-    const ok = writeSse(p.res, {
-      id: p.completionId,
-      object: 'chat.completion.chunk',
-      created: p.created,
-      model: p.model,
-      choices: [
-        {
-          index: 0,
-          delta: sentRole ? { reasoning_content: chunk } : { role: 'assistant', reasoning_content: chunk },
-          finish_reason: null,
-        },
-      ],
-    })
-    sentRole = true
-    framesEmitted++
-    const aborted = maybeAbort()
-    if (!ok || aborted) {
-      const em = Math.max(1, Math.round(pacer.tokensEmitted))
-      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted }
-    }
-    await pacer.pace(chunk)
-  }
-
-  // 2. Stream assistant text content
-  for (const chunk of splitIntoChunks(p.content)) {
-    const ok = writeSse(p.res, {
-      id: p.completionId,
-      object: 'chat.completion.chunk',
-      created: p.created,
-      model: p.model,
-      choices: [
-        {
-          index: 0,
-          delta: sentRole ? { content: chunk } : { role: 'assistant', content: chunk },
-          finish_reason: null,
-        },
-      ],
-    })
-    sentRole = true
-    framesEmitted++
-    const aborted = maybeAbort()
-    if (!ok || aborted) {
-      const em = Math.max(1, Math.round(pacer.tokensEmitted))
-      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted }
-    }
-    await pacer.pace(chunk)
-  }
-
-  // 3. Stream chunked tool_calls
-  if (hasTools) {
-    for (let tcIdx = 0; tcIdx < p.toolCalls!.length; tcIdx++) {
-      const tc = p.toolCalls![tcIdx]!
-      const argChunks = paceArgs
-        ? splitIntoChunks(tc.function.arguments)
-        : splitIntoChunks(tc.function.arguments, UNPACED_CHUNK_CHARS)
-      const firstArg = argChunks[0] ?? ''
-      const okFirst = writeSse(p.res, {
-        id: p.completionId,
-        object: 'chat.completion.chunk',
-        created: p.created,
-        model: p.model,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              ...(sentRole ? {} : { role: 'assistant' }),
-              tool_calls: [
-                {
-                  index: tcIdx,
-                  id: tc.id,
-                  type: 'function',
-                  function: { name: tc.function.name, arguments: firstArg },
-                },
-              ],
-            },
-            finish_reason: null,
-          },
-        ],
-      })
-      sentRole = true
-      framesEmitted++
-      const abortedFirst = maybeAbort()
-      if (!okFirst || abortedFirst) {
-        const em = Math.max(1, Math.round(pacer.tokensEmitted))
-        return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted: abortedFirst }
-      }
-      if (paceArgs) await pacer.pace(tc.function.name + firstArg)
-
-      for (let i = 1; i < argChunks.length; i++) {
-        const chunk = argChunks[i]!
-        const ok = writeSse(p.res, {
-          id: p.completionId,
-          object: 'chat.completion.chunk',
-          created: p.created,
-          model: p.model,
-          choices: [
-            {
-              index: 0,
-              delta: { tool_calls: [{ index: tcIdx, function: { arguments: chunk } }] },
-              finish_reason: null,
-            },
-          ],
-        })
-        framesEmitted++
-        const aborted = maybeAbort()
-        if (!ok || aborted) {
-          const em = Math.max(1, Math.round(pacer.tokensEmitted))
-          return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec, aborted }
-        }
-        if (paceArgs) await pacer.pace(chunk)
-      }
-    }
-  }
-
-  const pacedTokens = Math.max(1, Math.round(pacer.tokensEmitted))
-  const finalCompletionTokens = paceArgs
-    ? Math.max(pacedTokens, completionTokens)
-    : Math.max(pacedTokens, pacedTokens + Math.ceil(toolArgsLen / CHARS_PER_TOKEN))
-
-  writeSse(p.res, {
-    id: p.completionId,
-    object: 'chat.completion.chunk',
-    created: p.created,
-    model: p.model,
-    choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-    usage: {
-      prompt_tokens: p.promptTokens,
-      completion_tokens: finalCompletionTokens,
-      total_tokens: p.promptTokens + finalCompletionTokens,
-    },
-  })
-  if (!p.res.writableEnded) {
-    p.res.write('data: [DONE]\n\n')
-    p.res.end()
-  }
-  return { completionTokens: finalCompletionTokens, pacedTokens, streamSec: pacer.elapsedSec, aborted: false }
 }

@@ -1,7 +1,7 @@
 {
   "name": "@dinkerlay/mock-llm",
-  "version": "0.1.0",
-  "description": "High-concurrency OpenAI/DeepSeek-compatible Mock LLM server with selectable multi-domain benchmark traces (SWE, TerminalBench, SciCode, Finance, Search Synthesis) and Record & Replay for load-testing AI Agent platforms.",
+  "version": "0.2.0",
+  "description": "High-concurrency multi-protocol Mock LLM server (OpenAI Chat Completions, Anthropic Messages, OpenAI Responses, Google Gemini) with selectable multi-domain benchmark traces and Record & Replay for load-testing AI Agent platforms.",
   "type": "module",
   "license": "MIT",
   "repository": {

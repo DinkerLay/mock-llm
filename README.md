@@ -1,11 +1,11 @@
 # `@dinkerlay/mock-llm`
 
-**High-Concurrency OpenAI / DeepSeek-Compatible Mock LLM Server with Selectable Multi-Domain Benchmark Traces & Record/Replay**
+**High-Concurrency Multi-Protocol Mock LLM Server (OpenAI Chat Completions · Anthropic Claude Messages · OpenAI Responses · Google Gemini) with Selectable Multi-Domain Benchmark Traces & Record/Replay**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org)
 
-Load-test multi-tenant AI Agent platforms (`dsh-server`, OpenHands, Claude Code runners, cloud sandboxes, LangGraph, custom agent backends) at **500+ concurrent realistic multi-turn sessions** with **zero LLM API cost** and **100% real sandbox verification**.
+Load-test multi-tenant AI Agent platforms (`dsh-server`, Claude Code, Codex CLI, Gemini CLI, OpenHands, cloud sandboxes, LangGraph, Vercel AI SDK, custom agent backends) at **500+ concurrent realistic multi-turn sessions** with **zero LLM API cost** and **100% real sandbox verification**.
 
 ---
 
@@ -16,19 +16,33 @@ Load-test multi-tenant AI Agent platforms (`dsh-server`, OpenHands, Claude Code 
 | Protocol mock servers (`LLMSim`, `mockllm`) | Simulate HTTP/SSE rules | Empty shells — zero benchmark datasets or verified multi-turn traces |
 | Agent eval harnesses (`Harbor`, `EvalScope`) | Grade real LLMs on tasks | Requires live frontier APIs; cannot simulate 500 concurrent LLM streams cheaply |
 | GPU inference benchmarks (`AIPerf`, `vLLM bench`) | Stress inference throughput | No agent tool-call loops, multi-turn verification, or sandbox round-trips |
-| **`@dinkerlay/mock-llm`** | **Selectable multi-domain gold traces + strict `tok/s` streaming + Record & Replay** | **Zero-cost, realistic, sandbox-verified load testing for any OpenAI/DeepSeek agent stack** |
+| **`@dinkerlay/mock-llm`** | **4 native protocols + selectable multi-domain gold traces + strict `tok/s` streaming + Record & Replay** | **Zero-cost, realistic, sandbox-verified load testing for OpenAI, DeepSeek, Claude, Codex, and Gemini agent stacks** |
+
+---
+
+## Supported Wire Protocols
+
+Every protocol parses into ONE canonical intermediate representation and shares the exact same monotonic `tok/s` pacer, multi-turn tool-call verifier, fault injector, and cassette replay store:
+
+| Protocol | Generation Endpoints | Discovery / Token Count | Streaming Format | Thinking / Reasoning | Tool Calls |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **OpenAI / DeepSeek Chat Completions** | `POST /v1/chat/completions`, `/chat/completions` | `GET /v1/models`, `/models` | `data: <chunk>\n\n` + `data: [DONE]` | `delta.reasoning_content` | Chunked `delta.tool_calls` |
+| **Anthropic / Claude Messages** | `POST /v1/messages`, `/messages` | `GET /v1/models`, `POST /v1/messages/count_tokens` | Named `event:` SSE ending in `message_stop` | `thinking` (`thinking_delta` + `signature_delta`) | `tool_use` (`input_json_delta`) + `tool_result` |
+| **OpenAI Responses API** | `POST /v1/responses`, `/responses` (stateless + `previous_response_id`) | `GET /v1/models` | Named `event:` SSE with monotonic `sequence_number` ending in `response.completed` | `reasoning` item (`reasoning_summary_text.delta`) | `function_call` (`function_call_arguments.delta`) + `function_call_output` |
+| **Google Gemini API** | `POST /v1beta/models/:model:generateContent`, `:streamGenerateContent` (+ `/v1/models/:model:*`) | `GET /v1beta/models`, `GET /v1beta/models/:model`, `POST ...:countTokens` | `?alt=sse` SSE OR chunked JSON array `[\n...\n]` | `parts[].{ text, thought: true }` + `thoughtsTokenCount` | `functionCall` + `functionResponse` |
 
 ---
 
 ## Architecture
 
 ```text
-  Load Driver / Agent Server (e.g. dsh-server, OpenHands, k6, custom harness)
+  Load Driver / Agent SDK (dsh-server, Claude Code, Codex CLI, Gemini CLI, Vercel AI SDK, LangGraph)
       │
-      ├── GET  /v1/datasets          ──► Inspect all 19 selectable datasets & C5 status
-      ├── POST /v1/scenarios/sample  ──► Deterministic weighted or full-drain multi-turn plans
-      ├── POST /v1/chat/completions  ──► OpenAI / DeepSeek SSE stream (reasoning + content + tool_calls + usage)
-      └── GET  /health & /metrics    ──► Live telemetry & Prometheus metrics
+      ├── POST /v1/chat/completions                      ──► OpenAI / DeepSeek Chat Completions
+      ├── POST /v1/messages (+ /v1/messages/count_tokens)──► Anthropic / Claude Messages API
+      ├── POST /v1/responses (stateless & prev_resp_id)  ──► OpenAI Responses API
+      ├── POST /v1beta/models/:m:(stream)GenerateContent ──► Google Gemini API (?alt=sse & JSON array)
+      └── GET  /health, /metrics, /v1/datasets, /v1/scenarios/sample
                  │
                  ▼
      ┌───────────────────────────────────────────────────────────────────┐
@@ -37,7 +51,7 @@ Load-test multi-tenant AI Agent platforms (`dsh-server`, OpenHands, Claude Code 
      │  │ Monotonic tok/s     │  │ Unified Multi-   │  │ Record &     │  │
      │  │ Pacer (200 tok/s)   │  │ Turn Trace       │  │ Replay .jsonl│  │
      │  │ + TTFT Jitter       │  │ Compiler (8 Cat) │  │ Cassette     │  │
-     │  │ + Fault Injection   │  │ + Real Tool Check│  │ Proxy        │  │
+     │  │ + Native Faults     │  │ + Real Tool Check│  │ (All 4 Proto)│  │
      │  └─────────────────────┘  └──────────────────┘  └──────────────┘  │
      └───────────────────────────────────────────────────────────────────┘
                  │                                         ▲
@@ -153,13 +167,17 @@ curl http://localhost:4900/v1/datasets
 
 ## HTTP API Reference
 
-- `GET /health` — Live server telemetry (loaded scenarios by dataset/category, actual `tok/s`, active/peak streams, token totals, verified pass/fail counts, fault counters, cassette stats).
-- `GET /metrics` — Prometheus exposition format metrics.
-- `GET /v1/models` — OpenAI-compatible model list.
+- `GET /health` — Live server telemetry (supported protocols, per-protocol request counts, loaded scenarios by dataset/category, actual `tok/s`, active/peak streams, token totals, verified pass/fail counts, fault counters, cassette stats).
+- `GET /metrics` — Prometheus exposition format metrics (including `mock_llm_protocol_requests_total{protocol="..."}`).
+- `GET /v1/models` — OpenAI & Anthropic compatible model list.
+- `GET /v1beta/models` & `GET /v1beta/models/:model` — Google Gemini model discovery.
 - `GET /v1/datasets` — Full selectable dataset catalog with sync availability, C5 verification status, and active category weights.
 - `GET /v1/scenarios?category=finance&dataset=convfinqa&limit=100` — Paginated scenario listing.
 - `POST /v1/scenarios/sample` — Seeded deterministic scenario sampler (`{ count, seed, mode: "weighted" | "drain-all", categories, datasets, userTag }`) returning ready-to-run multi-turn prompts and expected verification markers.
-- `POST /v1/chat/completions` — OpenAI / DeepSeek Chat Completions endpoint supporting SSE streaming, `delta.reasoning_content`, chunked `delta.tool_calls`, and accurate `usage`.
+- `POST /v1/chat/completions` (`/chat/completions`) — OpenAI / DeepSeek Chat Completions (streaming SSE & JSON, `reasoning_content`, chunked `tool_calls`, `usage`).
+- `POST /v1/messages` (`/messages`) & `POST /v1/messages/count_tokens` — Anthropic / Claude Messages API (named SSE events `message_start`/`content_block_*`/`message_delta`/`message_stop`, `thinking`+`signature_delta`, `tool_use`/`input_json_delta`, `tool_result`).
+- `POST /v1/responses` (`/responses`) — OpenAI Responses API (stateless `input` & stateful `previous_response_id`, named SSE events with monotonic `sequence_number`, `reasoning`, `message`, `function_call`, `function_call_output`).
+- `POST /v1beta/models/:model:generateContent`, `:streamGenerateContent` (`?alt=sse` or JSON array), `:countTokens` (+ `/v1/models/:model:*`) — Google Gemini Generative Language API (`thought: true`, `functionCall`/`functionResponse`, `usageMetadata`).
 
 ---
 

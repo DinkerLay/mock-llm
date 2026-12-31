@@ -106,7 +106,7 @@ function printHelp(): void {
   console.log(`@dinkerlay/mock-llm — Selectable Multi-Domain Trace-Replay Mock LLM Server
 
 Usage:
-  mock-llm serve [options]       Start OpenAI/DeepSeek-compatible streaming Mock LLM server
+  mock-llm serve [options]       Start multi-protocol (OpenAI Chat/Responses, Anthropic, Gemini) Mock LLM server
   mock-llm datasets [--json]     List all selectable public datasets and local sync status
   mock-llm sync [options]        Sync & C5-verify selected public datasets into data/catalog/
 
@@ -272,6 +272,9 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
   console.log(
     `[mock-llm] listening on http://${inst.host}:${inst.port} ` +
       `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, scenarios=${inst.catalog.scenarios.length})`,
+  )
+  console.log(
+    `[mock-llm] protocols: openai-chat (/v1/chat/completions), anthropic-messages (/v1/messages), openai-responses (/v1/responses), gemini (/v1beta/models/:model:streamGenerateContent)`,
   )
   console.log(`[mock-llm] loaded datasets: ${activeDs}`)
   if (cassettePath) {

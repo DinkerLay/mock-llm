@@ -493,6 +493,7 @@ export class TraceCatalog {
       readonly excludeTraceId?: string
       readonly requireTools?: boolean
       readonly depthTier?: DepthTier
+      readonly predicate?: (tr: NativeTrace) => boolean
     },
   ): NativeTrace {
     const pickCategory = (): ScenarioCategoryId => {
@@ -510,19 +511,24 @@ export class TraceCatalog {
       if (opts?.excludeTraceId && tr.id === opts.excludeTraceId && this.traces.length > 1) return false
       if (opts?.depthTier && tr.depthTier !== opts.depthTier) return false
       if (opts?.requireTools && tr.toolNames.length === 0) return false
+      if (opts?.predicate && !opts.predicate(tr)) return false
       return true
     }
 
-    for (let attempt = 0; attempt < 16; attempt++) {
+    for (let attempt = 0; attempt < 24; attempt++) {
       const cat = pickCategory()
       const deck = this.weightedDecks.get(cat)
       if (!deck || deck.items.length === 0) continue
-      if (deck.cursor >= deck.items.length) {
-        deck.items = shuffleWithRng(deck.items, rng)
-        deck.cursor = 0
+      const deckLen = deck.items.length
+      // Scan within chosen category deck first to preserve exact category traffic-mix weights
+      for (let probe = 0; probe < Math.min(deckLen, 8); probe++) {
+        if (deck.cursor >= deck.items.length) {
+          deck.items = shuffleWithRng(deck.items, rng)
+          deck.cursor = 0
+        }
+        const candidate = deck.items[deck.cursor++]!
+        if (matchesOpts(candidate)) return candidate
       }
-      const candidate = deck.items[deck.cursor++]!
-      if (matchesOpts(candidate)) return candidate
     }
 
     // Fallback linear scan respecting constraints

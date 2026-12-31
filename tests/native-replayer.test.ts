@@ -511,3 +511,397 @@ test('INV-5 & INV-6: undeclared tool filtering, container path normalization, an
     await srv.close()
   }
 })
+
+// ── C5 Permanent Regression Suite (Round-1 L3 Adversarial Findings P0-1..P0-4, P1-1..P1-7, P2-1, P2-5) ──
+
+import {
+  MAX_TOOL_ARGS_BYTES,
+  SessionCursorStore,
+  adaptStepToolCalls,
+  boundJsonObjectToMaxBytes,
+  detectAuxiliaryRequest,
+  normalizeWorkspacePath,
+} from '../src/session-store.js'
+import { TraceCatalog } from '../src/traces/catalog.js'
+import type { NativeTrace } from '../src/types.js'
+import type { CanonicalToolDefinition } from '../src/protocols/types.js'
+
+const DSH_CANONICAL_TOOLS: CanonicalToolDefinition[] = FULL_DSH_TOOLS.map((t) => ({
+  name: t.function.name,
+  properties: t.function.parameters.properties as Record<string, unknown>,
+  required: [...(t.function.parameters.required ?? [])],
+}))
+
+test('C5 Regression (P0-1, P0-2, P1-6): stale Turn-1 tag never hijacks Turn-2, trailing <system-reminder> preserves chaining, and checkpoints/job notices never false-chain', async () => {
+  const srv = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v2',
+    ttftMs: 0,
+    tokPerSec: 100_000,
+    selection: { profile: 'starter' },
+  })
+  try {
+    const list = (await (await fetch(`http://127.0.0.1:${srv.port}/v1/traces`)).json()) as {
+      items: Array<{ id: string; stepCount: number }>
+    }
+    const traceA = list.items.find((t) => t.stepCount >= 3)!
+    const sid = 'sess-p01-p02-p16'
+
+    // Turn 1 with explicit [TRACE|...] tag driven to completion
+    const msgs: Array<Record<string, unknown>> = [
+      { role: 'user', content: `[TRACE|${traceA.id}|r1] Run Turn 1.` },
+    ]
+    let turn1Step0Args = ''
+    for (let i = 0; i < 30; i++) {
+      const r = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+      const ch = r.json.choices[0]!
+      if (i === 0) turn1Step0Args = ch.message.tool_calls?.[0]?.function.arguments ?? ''
+      msgs.push(ch.message as unknown as Record<string, unknown>)
+      if (ch.finish_reason === 'stop') break
+      for (const tc of ch.message.tool_calls ?? []) {
+        msgs.push({ role: 'tool', tool_call_id: tc.id, content: 'ok' })
+      }
+    }
+
+    // P1-6: Idle compaction checkpoint & background-job settlement notice on completed session MUST NOT trigger chaining
+    const healthBeforeIdle = (await (await fetch(`http://127.0.0.1:${srv.port}/health`)).json()) as {
+      sessionChainsTotal: number
+    }
+    await postChat(
+      srv.port,
+      {
+        messages: [
+          ...msgs,
+          {
+            role: 'user',
+            content:
+              'This is an automatically generated checkpoint condensing an earlier span.\n<compacted-summary>Summary</compacted-summary>',
+          },
+        ],
+        tools: FULL_DSH_TOOLS,
+      },
+      { 'x-session-id': sid },
+    )
+    await postChat(
+      srv.port,
+      {
+        messages: [
+          ...msgs,
+          { role: 'user', content: 'background job bg_9 (bash) finished [status: completed]' },
+        ],
+        tools: FULL_DSH_TOOLS,
+      },
+      { 'x-session-id': sid },
+    )
+    await postChat(
+      srv.port,
+      {
+        messages: [...msgs, { role: 'user', content: 'background job ended; use job_list for id.' }],
+        tools: FULL_DSH_TOOLS,
+      },
+      { 'x-session-id': sid },
+    )
+    const healthAfterIdle = (await (await fetch(`http://127.0.0.1:${srv.port}/health`)).json()) as {
+      sessionChainsTotal: number
+    }
+    assert.equal(
+      healthAfterIdle.sessionChainsTotal,
+      healthBeforeIdle.sessionChainsTotal,
+      'P1-6: Compaction checkpoints and job settlement notices must NOT falsely chain a completed session',
+    )
+
+    // P0-2: Turn 2 genuine follow-up WITH real DSH trailing <system-reminder> MUST chain cleanly
+    msgs.push({ role: 'user', content: 'Turn 2 natural follow-up without any explicit tag.' })
+    msgs.push({
+      role: 'user',
+      content: '<system-reminder>\nCurrent time: 2026-12-31T19:00:00Z\n</system-reminder>',
+    })
+    const t2s0 = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+    const healthAfterChain = (await (await fetch(`http://127.0.0.1:${srv.port}/health`)).json()) as {
+      sessionChainsTotal: number
+    }
+    assert.equal(
+      healthAfterChain.sessionChainsTotal,
+      healthBeforeIdle.sessionChainsTotal + 1,
+      'P0-2: Trailing <system-reminder> must NOT block Turn-2 natural follow-up chaining',
+    )
+    const t2Tc0 = t2s0.json.choices[0]!.message.tool_calls?.[0]
+    assert.ok(t2Tc0, 'Turn 2 step 0 should emit a tool call')
+
+    // P0-1: Tool result returns on Turn 2 while Turn 1 [TRACE|traceA|r1] still sits in message history -> MUST NOT hijack!
+    msgs.push(t2s0.json.choices[0]!.message as unknown as Record<string, unknown>)
+    msgs.push({ role: 'tool', tool_call_id: t2Tc0.id, content: 'turn 2 step 0 ok' })
+    const t2s1 = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+    const healthAfterT2S1 = (await (await fetch(`http://127.0.0.1:${srv.port}/health`)).json()) as {
+      sessionChainsTotal: number
+    }
+    assert.equal(
+      healthAfterT2S1.sessionChainsTotal,
+      healthAfterChain.sessionChainsTotal,
+      'P0-1: Stale Turn-1 [TRACE|...] tag in history must NEVER re-match or hijack Turn 2',
+    )
+    const t2s1Args = t2s1.json.choices[0]!.message.tool_calls?.[0]?.function.arguments ?? ''
+    assert.notEqual(
+      t2s1Args,
+      turn1Step0Args,
+      'P0-1: Turn 2 step 1 must NOT rewind back to Turn 1 step 0',
+    )
+  } finally {
+    await srv.close()
+  }
+})
+
+test('C5 Regression (P0-2, P0-4): real DSH background job markers, trailing <system-reminder>, multi-poll [status: running], and no false positives', async () => {
+  const srv = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v2',
+    ttftMs: 0,
+    tokPerSec: 100_000,
+    selection: { profile: 'starter' },
+  })
+  try {
+    const list = (await (await fetch(`http://127.0.0.1:${srv.port}/v1/traces`)).json()) as {
+      items: Array<{ id: string; stepCount: number }>
+    }
+    const multiTrace = list.items.find((t) => t.stepCount >= 4)!
+    const sid = 'sess-p04-real-dsh-jobs'
+
+    const msgs: Array<Record<string, unknown>> = [
+      { role: 'user', content: `[TRACE|${multiTrace.id}|jrun] start` },
+    ]
+    const r0 = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+    const tc0 = r0.json.choices[0]!.message.tool_calls![0]!
+    msgs.push(r0.json.choices[0]!.message as unknown as Record<string, unknown>)
+
+    // P0-4 #1 + P0-2: `started background job bg_42` followed by trailing `<system-reminder>`
+    msgs.push({ role: 'tool', tool_call_id: tc0.id, content: 'started background job bg_42' })
+    msgs.push({ role: 'user', content: '<system-reminder>Time sampled while preparing turn.</system-reminder>' })
+    const p1 = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+    const p1Tc = p1.json.choices[0]!.message.tool_calls?.[0]
+    assert.equal(p1Tc?.function.name, 'job_output', 'Must emit job_output on `started background job` + trailing reminder')
+    assert.equal((JSON.parse(p1Tc!.function.arguments) as Record<string, unknown>).job_id, 'bg_42')
+
+    // P0-4 #2: Multi-poll `(no new output)\n[status: running]` + trailing `<system-reminder>` continues polling bg_42
+    msgs.push(p1.json.choices[0]!.message as unknown as Record<string, unknown>)
+    msgs.push({ role: 'tool', tool_call_id: p1Tc!.id, content: '(no new output)\n[status: running]' })
+    msgs.push({ role: 'user', content: '<system-reminder>tick 2</system-reminder>' })
+    const p2 = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+    const p2Tc = p2.json.choices[0]!.message.tool_calls?.[0]
+    assert.equal(p2Tc?.function.name, 'job_output', 'Must keep polling remembered pendingJobId on [status: running]')
+    assert.equal((JSON.parse(p2Tc!.function.arguments) as Record<string, unknown>).job_id, 'bg_42')
+
+    // P0-4 #3: Terminal `[status: completed]` + prose mentioning "moved to background job automatically." MUST NOT emit bogus job_output
+    msgs.push(p2.json.choices[0]!.message as unknown as Record<string, unknown>)
+    msgs.push({
+      role: 'tool',
+      tool_call_id: p2Tc!.id,
+      content: 'Note: long commands are moved to background job automatically.\n[status: completed]',
+    })
+    const resumed = await postChat(srv.port, { messages: msgs, tools: FULL_DSH_TOOLS }, { 'x-session-id': sid })
+    const resumedTc = resumed.json.choices[0]!.message.tool_calls?.[0]
+    assert.notEqual(
+      resumedTc?.function.name,
+      'job_output',
+      'Must NOT trigger false-positive job_output on prose or [status: completed]',
+    )
+  } finally {
+    await srv.close()
+  }
+})
+
+test('C5 Regression (P0-3, P1-2, P1-3, P1-7): bash.workdir & Windows/null-byte paths, str_replace_editor dispatch, Toolathon aliases, and hard 256 KiB arg bound', () => {
+  // P1-3 path hygiene
+  assert.equal(normalizeWorkspacePath('..\\..\\etc\\passwd'), 'etc/passwd')
+  assert.equal(normalizeWorkspacePath('C:\\Users\\foo\\secret.txt'), 'Users/foo/secret.txt')
+  assert.equal(normalizeWorkspacePath('/app/foo\u0000bar.txt'), 'foobar.txt')
+  assert.equal(normalizeWorkspacePath('/tmp'), '.tmp')
+  assert.equal(normalizeWorkspacePath('/tmp_workspace/sam3'), 'sam3')
+  assert.equal(normalizeWorkspacePath('/mnt/jfs-00/proj/file.py'), 'proj/file.py')
+
+  // P0-3: bash.workdir + str_replace_editor (view / create / str_replace / undo_edit) + P1-7 Toolathon adapters
+  const adapted = adaptStepToolCalls({
+    step: {
+      reasoning: '',
+      content: '',
+      finishReason: 'tool_calls',
+      toolCalls: [
+        { name: 'bash', arguments: JSON.stringify({ command: 'ls', workdir: '/tmp_workspace/sam3' }) },
+        {
+          name: 'str_replace_editor',
+          arguments: JSON.stringify({ command: 'view', path: '/workspace/a.py', view_range: [10, 20] }),
+        },
+        {
+          name: 'str_replace_editor',
+          arguments: JSON.stringify({ command: 'create', path: '/app/b.py', file_text: 'print(1)\n' }),
+        },
+        {
+          name: 'str_replace_editor',
+          arguments: JSON.stringify({ command: 'str_replace', path: '/app/b.py', old_str: '1', new_str: '2' }),
+        },
+        {
+          name: 'str_replace_editor',
+          arguments: JSON.stringify({ command: 'undo_edit', path: '/app/b.py' }),
+        },
+        {
+          name: 'local-python-execute',
+          arguments: JSON.stringify({ code: 'print(42)' }),
+        },
+        {
+          name: 'filesystem-edit_file',
+          arguments: JSON.stringify({ path: '/tmp_workspace/x.txt', edits: [{ oldText: 'old', newText: 'new' }] }),
+        },
+        {
+          name: 'filesystem-directory_tree',
+          arguments: JSON.stringify({ path: '/workspace/src' }),
+        },
+      ],
+    },
+    declaredTools: DSH_CANONICAL_TOOLS,
+    callIdPrefix: 'c_p03',
+    normalizeContainerPaths: true,
+  })
+
+  // undo_edit dropped -> 7 calls remain
+  assert.equal(adapted.length, 7)
+  assert.equal(adapted[0]!.name, 'bash')
+  assert.equal(JSON.parse(adapted[0]!.arguments).workdir, 'sam3')
+
+  assert.equal(adapted[1]!.name, 'read')
+  assert.equal(JSON.parse(adapted[1]!.arguments).path, 'a.py')
+  assert.equal('command' in JSON.parse(adapted[1]!.arguments), false)
+
+  assert.equal(adapted[2]!.name, 'write')
+  assert.deepEqual(JSON.parse(adapted[2]!.arguments), { path: 'b.py', content: 'print(1)\n' })
+
+  assert.equal(adapted[3]!.name, 'edit')
+  assert.deepEqual(JSON.parse(adapted[3]!.arguments), { path: 'b.py', old_string: '1', new_string: '2' })
+
+  assert.equal(adapted[4]!.name, 'bash')
+  assert.ok(String(JSON.parse(adapted[4]!.arguments).command).includes('python3 - <<'))
+
+  assert.equal(adapted[5]!.name, 'edit')
+  assert.deepEqual(JSON.parse(adapted[5]!.arguments), { path: 'x.txt', old_string: 'old', new_string: 'new' })
+
+  assert.equal(adapted[6]!.name, 'glob')
+  assert.deepEqual(JSON.parse(adapted[6]!.arguments), { pattern: '**/*', path: 'src' })
+
+  // P1-2: Multi-key, deeply nested, and JSON-escape-amplified payloads strictly <= MAX_TOOL_ARGS_BYTES
+  const multiKey: Record<string, unknown> = {}
+  for (let i = 0; i < 6; i++) multiKey[`k${i}`] = 'A'.repeat(50_000)
+  const nested = { nested: { data: 'B'.repeat(350_000) } }
+  const nullFlood = { data: '\u0000'.repeat(100_000) }
+  for (const payload of [multiKey, nested, nullFlood]) {
+    const out = boundJsonObjectToMaxBytes(payload, MAX_TOOL_ARGS_BYTES)
+    assert.ok(
+      Buffer.byteLength(out, 'utf8') <= MAX_TOOL_ARGS_BYTES,
+      `Expected <= ${MAX_TOOL_ARGS_BYTES} bytes, got ${Buffer.byteLength(out, 'utf8')}`,
+    )
+    assert.doesNotThrow(() => JSON.parse(out))
+  }
+})
+
+test('C5 Regression (P1-1, P2-1, P2-5): upstream DSH auxiliary purposes, NaN store validation, and intermediate text step continuation', () => {
+  // P1-1: Real DSH LlmRequestPurposeMap values + prompt-based compaction WITH tools + trailing reminder
+  const baseReq = {
+    protocol: 'openai-chat' as const,
+    model: 'mock-llm-v2',
+    stream: false,
+    messages: [{ role: 'user' as const, content: 'Fix bug' }],
+    tools: DSH_CANONICAL_TOOLS,
+    rawBody: {},
+  }
+  for (const purpose of ['timeline-report', 'auto-review', 'translation']) {
+    assert.equal(detectAuxiliaryRequest({ 'x-dsh-purpose': purpose }, baseReq), 'auxiliary')
+  }
+  assert.equal(detectAuxiliaryRequest({ 'x-dsh-purpose': 'agent' }, baseReq), null)
+
+  // Real DSH compaction directive with non-empty tools[] AND trailing <system-reminder>
+  assert.equal(
+    detectAuxiliaryRequest(
+      {},
+      {
+        ...baseReq,
+        messages: [
+          { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION of this conversation.' },
+          { role: 'user', content: '<system-reminder>clock tick</system-reminder>' },
+        ],
+      },
+    ),
+    'compaction',
+  )
+  assert.equal(
+    detectAuxiliaryRequest(
+      {},
+      {
+        ...baseReq,
+        tools: [],
+        messages: [{ role: 'user', content: 'Update the session title from this JSON object: {"old":"x"}' }],
+      },
+    ),
+    'title',
+  )
+
+  // P2-1: Non-finite / NaN config values fail loud with RangeError
+  const dummyTrace: NativeTrace = {
+    schemaVersion: 2,
+    id: 'test:multi-text:1',
+    taskId: 'multi-text:1',
+    datasetId: 'builtin-starter',
+    category: 'coding-terminal',
+    depthTier: 'short',
+    license: 'MIT',
+    title: 'Multi-turn intermediate text trace',
+    sourceUrl: 'https://example.com',
+    initialPrompt: 'Step 0',
+    toolNames: ['bash'],
+    steps: [
+      { reasoning: 'r0', content: 'Intermediate clarification question?', toolCalls: [], finishReason: 'stop' },
+      {
+        reasoning: 'r1',
+        content: '',
+        toolCalls: [{ name: 'bash', arguments: '{"command":"echo ok"}' }],
+        finishReason: 'tool_calls',
+      },
+      { reasoning: 'r2', content: 'Final answer.', toolCalls: [], finishReason: 'stop' },
+    ],
+  }
+  const miniCatalog = {
+    getTrace: (id: string) => (id === dummyTrace.id ? dummyTrace : undefined),
+    drawWeightedTrace: () => dummyTrace,
+  } as unknown as TraceCatalog
+  assert.throws(() => new SessionCursorStore(miniCatalog, { maxSessions: Number.NaN }), RangeError)
+  assert.throws(() => new SessionCursorStore(miniCatalog, { ttlMs: Number.POSITIVE_INFINITY }), RangeError)
+  assert.throws(() => new SessionCursorStore(miniCatalog, { maxJobWaitPolls: 0 }), RangeError)
+
+  // P2-5: Intermediate non-tool step (idx=0 < totalSteps-1) does NOT prematurely mark session completed
+  const store = new SessionCursorStore(miniCatalog)
+  const t0 = store.resolveTurn(
+    { 'x-session-id': 'sess-p25' },
+    { ...baseReq, messages: [{ role: 'user', content: '[TRACE|test:multi-text:1|r1] go' }] },
+  )
+  assert.equal(t0.kind, 'turn')
+  if (t0.kind === 'turn') {
+    assert.equal(t0.stepIndex, 0)
+    assert.equal(t0.content, 'Intermediate clarification question?')
+    assert.equal(t0.toolCalls.length, 0)
+  }
+  const t1 = store.resolveTurn(
+    { 'x-session-id': 'sess-p25' },
+    {
+      ...baseReq,
+      messages: [
+        { role: 'user', content: '[TRACE|test:multi-text:1|r1] go' },
+        { role: 'assistant', content: 'Intermediate clarification question?' },
+        { role: 'user', content: 'Yes, proceed.' },
+      ],
+    },
+  )
+  assert.equal(t1.kind, 'turn')
+  if (t1.kind === 'turn') {
+    assert.equal(t1.stepIndex, 1, 'P2-5: Must continue to recorded step 1 instead of prematurely chaining')
+    assert.equal(t1.toolCalls[0]?.name, 'bash')
+  }
+  assert.equal(store.getStats().sessionChainsTotal, 0)
+})

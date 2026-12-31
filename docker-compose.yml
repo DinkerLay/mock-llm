@@ -13,14 +13,14 @@ services:
       MOCK_LLM_TOK_PER_SEC: "${MOCK_LLM_TOK_PER_SEC:-200}"
       MOCK_LLM_TTFT_MS: "${MOCK_LLM_TTFT_MS:-320}"
       MOCK_LLM_PROFILE: "${MOCK_LLM_PROFILE:-balanced}"
-      MOCK_LLM_REASONING_EFFORT: "${MOCK_LLM_REASONING_EFFORT:-short}"
+      MOCK_LLM_REASONING_EFFORT: "${MOCK_LLM_REASONING_EFFORT:-recorded}"
       # Optional: override reasoning token bounds explicitly (0..32000):
       # MOCK_LLM_REASONING_MIN_TOKENS: "500"
       # MOCK_LLM_REASONING_MAX_TOKENS: "2000"
-      # Optional: select specific datasets or categories:
-      # MOCK_LLM_DATASETS: "convfinqa,scicode,bigcodebench,design2code,hotpotqa"
-      # MOCK_LLM_CATEGORIES: "swe-repo,finance,search-synthesis"
-      # MOCK_LLM_WEIGHTS: "finance=0.35,swe-repo=0.25,frontend=0.2,search-synthesis=0.2"
+      # Optional: select specific native DSH datasets or 7-category traffic-mix weights:
+      # MOCK_LLM_DATASETS: "wildclaw-dsh,tb21-dsh,widesearch-swarm-dsh"
+      # MOCK_LLM_CATEGORIES: "coding-terminal,workplace-office,finance-docs"
+      # MOCK_LLM_WEIGHTS: "coding-terminal=0.35,workplace-office=0.25,finance-docs=0.2,writing-content=0.2"
     volumes:
       - ./data:/app/data
       - ./cassettes:/app/cassettes

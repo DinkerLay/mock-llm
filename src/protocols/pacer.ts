@@ -172,13 +172,32 @@ export function adaptToolCallArgs(
     }
   }
 
+  if (canonicalName === 'write') {
+    if ('file_text' in out && !('content' in out) && hasProp('content') && !hasProp('file_text')) {
+      out.content = out.file_text
+      delete out.file_text
+    }
+  }
+
   if (canonicalName === 'edit') {
+    // Normalize str_replace_editor (`old_str`/`new_str`) before schema property matching
+    if ('old_str' in out && !('old_string' in out) && !hasProp('old_str')) {
+      out.old_string = out.old_str
+      delete out.old_str
+    }
+    if ('new_str' in out && !('new_string' in out) && !hasProp('new_str')) {
+      out.new_string = out.new_str
+      delete out.new_str
+    }
     if ('old_string' in out && !hasProp('old_string')) {
       if (hasProp('oldString')) {
         out.oldString = out.old_string
         delete out.old_string
       } else if (hasProp('oldText')) {
         out.oldText = out.old_string
+        delete out.old_string
+      } else if (hasProp('old_str')) {
+        out.old_str = out.old_string
         delete out.old_string
       }
     }
@@ -188,6 +207,9 @@ export function adaptToolCallArgs(
         delete out.new_string
       } else if (hasProp('newText')) {
         out.newText = out.new_string
+        delete out.new_string
+      } else if (hasProp('new_str')) {
+        out.new_str = out.new_string
         delete out.new_string
       }
     }
@@ -204,6 +226,13 @@ export function adaptToolCallArgs(
     if ('command' in out && hasProp('cmd') && !hasProp('command')) {
       out.cmd = out.command
       delete out.command
+    }
+    if ('cwd' in out && hasProp('workdir') && !hasProp('cwd')) {
+      out.workdir = out.cwd
+      delete out.cwd
+    } else if ('workdir' in out && hasProp('cwd') && !hasProp('workdir')) {
+      out.cwd = out.workdir
+      delete out.workdir
     }
   }
 

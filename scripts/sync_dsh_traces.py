@@ -18,11 +18,14 @@ import collections
 import concurrent.futures
 import datetime
 import gzip
+import hashlib
 import io
 import json
 import os
 import pathlib
+import re
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -137,9 +140,36 @@ def clamp_str(val: Any, max_chars: int = MAX_TEXT_CHARS) -> str:
     return val[:max_chars] + "\n...[truncated]"
 
 
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+SYSTEM_REMINDER_BLOCK_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>", re.IGNORECASE)
+
+
+def _shrink_json_value(value: Any, max_str_chars: int, max_list_len: int, depth: int = 0) -> Any:
+    if isinstance(value, str):
+        cleaned = CONTROL_CHAR_RE.sub("", value)
+        if len(cleaned) > max_str_chars:
+            return cleaned[:max_str_chars] + "...[truncated]"
+        return cleaned
+    if isinstance(value, list):
+        if depth >= 8:
+            return ["[truncated]"]
+        return [_shrink_json_value(item, max_str_chars, max_list_len, depth + 1) for item in value[:max_list_len]]
+    if isinstance(value, dict):
+        if depth >= 8:
+            return {"_truncated": True}
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 200:
+                break
+            sk = CONTROL_CHAR_RE.sub("", str(k))[:128]
+            out[sk] = _shrink_json_value(v, max_str_chars, max_list_len, depth + 1)
+        return out
+    return value
+
+
 def normalize_tool_args(raw_args: Any) -> str:
     if isinstance(raw_args, dict):
-        obj: Any = raw_args
+        obj: dict[str, Any] = raw_args
     elif isinstance(raw_args, str):
         s = raw_args.strip()
         if not s:
@@ -152,13 +182,24 @@ def normalize_tool_args(raw_args: Any) -> str:
     else:
         return "{}"
     serialized = json.dumps(obj, ensure_ascii=False)
-    if len(serialized) > MAX_ARG_CHARS:
-        bounded = {
-            k: (v[:65_536] + "\n...[truncated]" if isinstance(v, str) and len(v) > 65_536 else v)
-            for k, v in obj.items()
-        }
-        serialized = json.dumps(bounded, ensure_ascii=False)
-    return serialized
+    if len(serialized) <= MAX_ARG_CHARS and len(serialized.encode("utf-8")) <= MAX_ARG_CHARS:
+        return serialized
+
+    for str_lim, list_lim in ((32_768, 256), (8_192, 128), (2_048, 64), (512, 32), (128, 16), (32, 8)):
+        shrunk = _shrink_json_value(obj, str_lim, list_lim)
+        serialized = json.dumps(shrunk, ensure_ascii=False)
+        if len(serialized) <= MAX_ARG_CHARS and len(serialized.encode("utf-8")) <= MAX_ARG_CHARS:
+            return serialized
+
+    fallback: dict[str, Any] = {"_truncated": True}
+    for k, v in obj.items():
+        sk = CONTROL_CHAR_RE.sub("", str(k))[:64]
+        cand = {**fallback, sk: _shrink_json_value(v, 32, 4)}
+        cand_ser = json.dumps(cand, ensure_ascii=False)
+        if len(cand_ser) > MAX_ARG_CHARS or len(cand_ser.encode("utf-8")) > MAX_ARG_CHARS:
+            break
+        fallback[sk] = cand[sk]
+    return json.dumps(fallback, ensure_ascii=False)
 
 
 def extract_text_from_content(content: Any) -> tuple[str, str, list[dict[str, str]]]:
@@ -204,9 +245,9 @@ def extract_steps_from_messages(messages: list[Any]) -> tuple[str, list[dict[str
         role = str(msg.get("role") or m.get("source") or "").lower()
         if role == "user" and not initial_prompt:
             _, txt, _ = extract_text_from_content(msg.get("content"))
-            txt_s = txt.strip()
-            if txt_s and not txt_s.startswith(SYSTEM_INJECTED_PREFIXES):
-                initial_prompt = clamp_str(txt_s, 16_000)
+            cleaned = SYSTEM_REMINDER_BLOCK_RE.sub("", txt).strip()
+            if cleaned and not cleaned.startswith(SYSTEM_INJECTED_PREFIXES):
+                initial_prompt = clamp_str(cleaned, 16_000)
         elif role in ("assistant", "agent"):
             blk_reason, txt, blk_tcs = extract_text_from_content(msg.get("content"))
             top_reason = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("thinking") or ""
@@ -246,8 +287,13 @@ def extract_steps_from_dsh_events(events: list[dict[str, Any]]) -> tuple[str, li
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
         if etype == "user/message" and not initial_prompt:
             _, txt, _ = extract_text_from_content(data.get("content"))
-            # Strip leading <system-reminder> block if a second text block has real prompt
-            lines = [p.strip() for p in txt.split("\n\n") if p.strip() and not p.strip().startswith("<system-reminder>")]
+            # Strip complete multi-paragraph <system-reminder>...</system-reminder> blocks (P2-3)
+            stripped = SYSTEM_REMINDER_BLOCK_RE.sub("", txt)
+            lines = [
+                p.strip()
+                for p in stripped.split("\n\n")
+                if p.strip() and not p.strip().startswith(SYSTEM_INJECTED_PREFIXES)
+            ]
             cand = "\n\n".join(lines).strip()
             if cand:
                 initial_prompt = clamp_str(cand, 16_000)
@@ -457,14 +503,14 @@ def sync_widesearch_swarm_dsh(max_traces: int | None) -> tuple[list[dict[str, An
                 continue
             parts = p.split("/")
             task_id = parts[1] if len(parts) >= 3 else p
-            sess_uuid = parts[2][:8] if len(parts) >= 4 else "main"
+            path_hash = hashlib.sha1(p.encode("utf-8")).hexdigest()[:10]
             tr = build_native_trace(
-                trace_id=f"widesearch:{task_id}:{sess_uuid}",
+                trace_id=f"widesearch:{task_id}:{path_hash}",
                 task_id=f"widesearch:{task_id}",
                 dataset_id="widesearch-swarm-dsh",
                 category="search-swarm",
                 license_str="MIT",
-                title=f"WideSearch Swarm ({task_id} / {sess_uuid})",
+                title=f"WideSearch Swarm ({task_id} / {path_hash})",
                 source_url=f"https://huggingface.co/datasets/{repo}",
                 initial_prompt=prompt,
                 steps=steps,
@@ -624,13 +670,19 @@ def sync_memmate_group(dataset_id: str, max_traces: int | None) -> tuple[list[di
     return traces, total_upstream, dict(skips)
 
 
+def _trace_richness(tr: dict[str, Any]) -> tuple[int, int]:
+    steps = tr.get("steps") or []
+    tool_count = sum(len(s.get("toolCalls") or []) for s in steps)
+    return (len(steps), tool_count)
+
+
 def deduplicate_by_task(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep the richest trace (most steps, then most tools) per unique taskId."""
     best: dict[str, dict[str, Any]] = {}
     for tr in traces:
         tid = tr["taskId"]
         cur = best.get(tid)
-        if cur is None or len(tr["steps"]) > len(cur["steps"]):
+        if cur is None or _trace_richness(tr) > _trace_richness(cur):
             best[tid] = tr
     return list(best.values())
 
@@ -642,14 +694,27 @@ def write_dataset_catalog(
     total_upstream: int,
     skip_reasons: dict[str, int],
 ) -> dict[str, Any]:
+    seen_ids: set[str] = set()
+    for tr in traces:
+        tid = str(tr.get("id") or "")
+        if not tid or tid in seen_ids:
+            raise ValueError(f"Duplicate or empty trace id detected in {dataset_id}: {tid!r}")
+        seen_ids.add(tid)
+
     catalog_dir.mkdir(parents=True, exist_ok=True)
     rel_file = f"{dataset_id}.jsonl.gz"
     out_path = catalog_dir / rel_file
-    tmp_path = catalog_dir / f".{rel_file}.tmp"
-    with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as gz:
-        for tr in traces:
-            gz.write(json.dumps(tr, ensure_ascii=False) + "\n")
-    os.replace(tmp_path, out_path)
+    fd, tmp_name = tempfile.mkstemp(dir=str(catalog_dir), prefix=f".{rel_file}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as gz:
+            for tr in traces:
+                gz.write(json.dumps(tr, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     depth_counts = {"short": 0, "medium": 0, "long": 0}
     cat_counts: dict[str, int] = collections.Counter()
@@ -761,9 +826,15 @@ def main() -> None:
             }
 
     manifest["generatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    tmp_manifest = catalog_dir / ".manifest.json.tmp"
-    tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp_manifest, manifest_path)
+    fd, tmp_m_name = tempfile.mkstemp(dir=str(catalog_dir), prefix=".manifest.json.", suffix=".tmp")
+    os.close(fd)
+    tmp_manifest = pathlib.Path(tmp_m_name)
+    try:
+        tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        tmp_manifest.unlink(missing_ok=True)
+        raise
     print(f"[sync] Wrote manifest: {manifest_path}", flush=True)
 
 

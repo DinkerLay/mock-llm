@@ -1,14 +1,18 @@
 /**
  * O(1) Bounded Stateful Turn-Cursor Replay Engine (`@dinkerlay/mock-llm` v2).
  *
- * Implements invariants INV-1 through INV-7:
+ * Implements invariants INV-1 through INV-7 with full upstream DSH wire compatibility:
  *   - INV-1: O(1) per-session cursor keyed by `x-session-id` (or `[TRACE|...]` / fallback fingerprint)
- *   - INV-2: Auxiliary (`x-dsh-purpose: title|compaction|auxiliary`) zero-pollution bypass
+ *   - INV-2: Auxiliary (`x-dsh-purpose` non-main purposes + DSH compaction/title-update directives) zero-pollution bypass
  *   - INV-3: Context compaction immunity (shrinking `messages` never rewinds server-side cursor)
- *   - INV-4: Native DSH background `job_output` pause/resume state machine with bounded loop guard
- *   - INV-5: Strict tool-schema filtering, semantic aliasing, and workspace path normalization
- *   - INV-6: Automatic multi-turn session chaining when a fresh user prompt follows `stop`
- *   - INV-7: Bounded LRU + TTL session map preventing unbounded memory growth under 500+ concurrency
+ *   - INV-4: Native DSH background `job_output` state machine (`moved to background job`,
+ *            `started background job`, multi-poll `[status: running]` with `pendingJobId`,
+ *            trailing `<system-reminder>` skip, and bounded max-poll guard)
+ *   - INV-5: Strict tool-schema filtering, `str_replace_editor` command dispatch, Toolathon
+ *            namespaced aliases, `bash.workdir` & Windows/null-byte path hygiene, hard 256 KiB byte cap
+ *   - INV-6: Multi-turn session chaining immune to stale Turn-1 tags, trailing `<system-reminder>`,
+ *            compaction checkpoints, and idle background-job settlement notices
+ *   - INV-7: Bounded LRU + TTL session map with fail-loud numeric validation
  */
 
 import crypto from 'node:crypto'
@@ -22,27 +26,44 @@ import {
   type CanonicalToolCall,
   type CanonicalToolDefinition,
 } from './protocols/index.js'
-import type { NativeTrace, SessionStoreConfig, TraceStep } from './types.js'
+import type { NativeTrace, SessionStoreConfig, TraceStep, TraceToolCall } from './types.js'
 import { createMulberry32, type TraceCatalog } from './traces/catalog.js'
 
 const DEFAULT_MAX_SESSIONS = 10_000
 const DEFAULT_TTL_MS = 30 * 60_000
 const DEFAULT_MAX_JOB_WAIT_POLLS = 8
-const MAX_TOOL_ARGS_BYTES = 256 * 1024
+export const MAX_TOOL_ARGS_BYTES = 256 * 1024
 
 const TRACE_TAG_RE = /\[TRACE\|([^|\]]+)\|([a-zA-Z0-9._-]+)\]/
 const LEGACY_TAG_RE = /\[(?:MOCK|WORK|BENCH)\|([^|\]]+)\|([a-zA-Z0-9._-]+)(?:\|[^|\]]+)?(?:\|(\d+))?\]/
 
-const BG_JOB_RE =
-  /\[still running after [^\]]*?;?\s*moved to background job\s+([a-zA-Z0-9._:-]+)\]|moved to background job\s+([a-zA-Z0-9._:-]+)/i
+// INV-4: Strictly anchored to real `@deepseek-ai/dsh-tool-bash` & `@deepseek-ai/dsh-tool-jobs` output formats
+const BG_JOB_START_RE =
+  /\[still running after [^\]]*?;\s*moved to background job\s+([a-zA-Z0-9._:-]+)\]|^started background job\s+([a-zA-Z0-9._:-]+)(?:\s|$)/im
+const JOB_RUNNING_STATUS_RE = /\[status:\s*(?:running|stopping)\]/i
+const JOB_TERMINAL_STATUS_RE = /\[status:\s*(?:completed|failed|killed|exited|cancelled|error)\]/i
 
+// INV-2: Purposes that represent main agent turns (any OTHER non-empty `x-dsh-purpose` is auxiliary!)
+const MAIN_CONVERSATION_PURPOSES = new Set([
+  'agent',
+  'main',
+  'primary',
+  'chat',
+  'conversation',
+  'subagent',
+  'default',
+])
+
+// P0-2 & P1-6: Upstream DSH system-injected `role: "user"` messages that must NOT be mistaken for
+// human follow-up prompts or break trailing tool-result inspection.
 const SYSTEM_INJECTED_USER_RE =
-  /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing turn\b|<compacted-summary>)/i
+  /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing turn\b|This is an automatically generated checkpoint\b|<compacted-summary>|background job\s+(?:[a-zA-Z0-9._:-]+\s*\([^)]*\)\s*finished|ended;\s*use job_list\b))/i
 
 const CONTAINER_ROOT_PREFIX_RE =
-  /^\/(?:app|workspace|tmp_workspace|testbed|repo|project|home\/[a-zA-Z0-9._-]+\/(?:workspace|app|project)|root\/(?:workspace|app))(\/|$)/i
+  /^\/(?:app|workspace|tmp_workspace|testbed|repo|project|mnt\/[^/]+|home\/[a-zA-Z0-9._-]+\/(?:workspace|app|project)|root\/(?:workspace|app))(\/|$)/i
 
-const FILE_TOOL_NAMES = new Set([
+const PATH_NORMALIZED_TOOLS = new Set([
+  'bash',
   'read',
   'write',
   'edit',
@@ -57,6 +78,14 @@ const FILE_TOOL_NAMES = new Set([
   'write_file',
   'edit_file',
   'view_file',
+  'terminal-run_command',
+  'filesystem-read_file',
+  'filesystem-read_text_file',
+  'filesystem-write_file',
+  'filesystem-edit_file',
+  'filesystem-search_files',
+  'filesystem-directory_tree',
+  'filesystem-list_directory',
 ])
 
 const PATH_ARG_KEYS = new Set([
@@ -68,6 +97,7 @@ const PATH_ARG_KEYS = new Set([
   'new_path',
   'directory',
   'cwd',
+  'workdir',
 ])
 
 const TOOL_SEMANTIC_ALIASES: Readonly<Record<string, readonly string[]>> = {
@@ -87,11 +117,31 @@ const TOOL_SEMANTIC_ALIASES: Readonly<Record<string, readonly string[]>> = {
   ripgrep: ['grep'],
   find_files: ['glob'],
   list_files: ['glob'],
+  // Toolathon / MCP namespaced tools (`memmate-tools`) mapped to standard DSH tools (P1-7)
+  'terminal-run_command': ['bash'],
+  'local-python-execute': ['bash'],
+  'filesystem-read_file': ['read'],
+  'filesystem-read_text_file': ['read'],
+  'filesystem-write_file': ['write'],
+  'filesystem-edit_file': ['edit'],
+  'filesystem-search_files': ['grep'],
+  'filesystem-directory_tree': ['glob'],
+  'filesystem-list_directory': ['glob'],
+  'filesystem-list_allowed_directories': ['glob'],
+  'fetch-fetch_txt': ['web_fetch'],
+  'fetch-fetch_html': ['web_fetch'],
+  'fetch-fetch_markdown': ['web_fetch'],
 }
 
 export interface ParsedExplicitTag {
   readonly traceId: string
   readonly runId: string
+}
+
+export function isSystemInjectedUserMessage(content: string): boolean {
+  const trimmed = content.trim()
+  if (trimmed.length === 0) return false
+  return SYSTEM_INJECTED_USER_RE.test(trimmed) || trimmed.startsWith('<compacted-summary>')
 }
 
 export function extractExplicitTag(messages: readonly CanonicalMessage[]): ParsedExplicitTag | null {
@@ -122,8 +172,8 @@ export function extractSessionIdHeader(headers: IncomingHttpHeaders): string | n
 export type AuxiliaryKind = 'title' | 'compaction' | 'auxiliary'
 
 /**
- * INV-2: Detects auxiliary / compaction / session-title calls that MUST bypass and
- * NEVER advance a session's main trace replay cursor.
+ * INV-2: Detects auxiliary / compaction / session-title / timeline-report / auto-review calls
+ * that MUST bypass and NEVER advance a session's main trace replay cursor.
  */
 export function detectAuxiliaryRequest(
   headers: IncomingHttpHeaders,
@@ -131,17 +181,10 @@ export function detectAuxiliaryRequest(
 ): AuxiliaryKind | null {
   const rawPurpose = headers['x-dsh-purpose'] ?? headers['x-mock-purpose']
   const purposeStr = (Array.isArray(rawPurpose) ? rawPurpose[0] : rawPurpose)?.trim().toLowerCase() ?? ''
-  if (purposeStr.length > 0) {
+  if (purposeStr.length > 0 && !MAIN_CONVERSATION_PURPOSES.has(purposeStr)) {
     if (purposeStr.includes('title')) return 'title'
     if (purposeStr.includes('compact') || purposeStr.includes('summar')) return 'compaction'
-    if (
-      purposeStr === 'auxiliary' ||
-      purposeStr === 'aux' ||
-      purposeStr === 'memory' ||
-      purposeStr === 'metadata'
-    ) {
-      return 'auxiliary'
-    }
+    return 'auxiliary'
   }
 
   const systemText = canonical.messages
@@ -155,15 +198,25 @@ export function detectAuxiliaryRequest(
   ) {
     return 'title'
   }
-  const userText = canonical.messages
-    .filter((m) => m.role === 'user')
-    .map((m) => m.content)
-    .join('\n')
-  if (/^generate the session title from this json array/im.test(userText)) {
+  const lastHumanUserMsg = [...canonical.messages]
+    .reverse()
+    .find((m) => m.role === 'user' && !isSystemInjectedUserMessage(m.content))
+  if (
+    lastHumanUserMsg &&
+    /^(?:generate|update) the session title from this json (?:array|object)/im.test(lastHumanUserMsg.content)
+  ) {
     return 'title'
   }
 
-  // Compaction summarization fallback ONLY when no tools are declared (avoids false positives on agent coding prompts)
+  // Real `@deepseek-ai/dsh-compaction-basic` places this directive in the latest user message even with tools[] non-empty
+  if (
+    lastHumanUserMsg &&
+    /^You are performing a CONTEXT CHECKPOINT COMPACTION\b/m.test(lastHumanUserMsg.content)
+  ) {
+    return 'compaction'
+  }
+
+  // Generic compaction summarization fallback ONLY when no tools are declared (avoids false positives on coding prompts)
   if (
     canonical.tools.length === 0 &&
     /summarize the conversation so far|compact(?:ing)? (?:the )?conversation history|context compaction/i.test(
@@ -177,20 +230,68 @@ export function detectAuxiliaryRequest(
 }
 
 /**
- * INV-4: Extracts pending background job ID from trailing contiguous tool results.
+ * INV-4 & P0-2 & P0-4: Inspects trailing contiguous `tool` messages (skipping trailing DSH
+ * `<system-reminder>` / time-context injected `user` messages) for active background jobs.
  */
-export function detectPendingBackgroundJobId(messages: readonly CanonicalMessage[]): string | null {
+export function detectPendingBackgroundJob(
+  messages: readonly CanonicalMessage[],
+  activePendingJobId: string | null,
+): { readonly jobId: string | null; readonly sawTerminalStatus: boolean } {
+  let sawAnyTool = false
+  let sawRunningStatus = false
+  let sawTerminalStatus = false
+
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (!m) continue
+    // P0-2: Skip trailing system-injected user messages appended by dsh-time-context / dsh-latest-reminder
+    if (!sawAnyTool && m.role === 'user' && isSystemInjectedUserMessage(m.content)) {
+      continue
+    }
     if (m.role !== 'tool') break
-    const match = BG_JOB_RE.exec(m.content)
-    if (match) {
-      const id = (match[1] ?? match[2] ?? '').trim()
-      if (id.length > 0) return id
+    sawAnyTool = true
+
+    const isTerminal = JOB_TERMINAL_STATUS_RE.test(m.content)
+    if (isTerminal) {
+      sawTerminalStatus = true
+      continue
+    }
+
+    const startMatch = BG_JOB_START_RE.exec(m.content)
+    if (startMatch) {
+      const id = (startMatch[1] ?? startMatch[2] ?? '').trim()
+      if (id.length > 0) return { jobId: id, sawTerminalStatus: false }
+    }
+
+    if (JOB_RUNNING_STATUS_RE.test(m.content)) {
+      sawRunningStatus = true
     }
   }
-  return null
+
+  if (activePendingJobId && sawRunningStatus && !sawTerminalStatus) {
+    return { jobId: activePendingJobId, sawTerminalStatus: false }
+  }
+  return { jobId: null, sawTerminalStatus }
+}
+
+/**
+ * Backwards-compatible wrapper exporting just the detected job ID.
+ */
+export function detectPendingBackgroundJobId(
+  messages: readonly CanonicalMessage[],
+  activePendingJobId: string | null = null,
+): string | null {
+  return detectPendingBackgroundJob(messages, activePendingJobId).jobId
+}
+
+function findDeclaredToolByExactOrCi(
+  name: string,
+  declaredTools: readonly CanonicalToolDefinition[],
+): CanonicalToolDefinition | null {
+  const exact = declaredTools.find((t) => t.name === name)
+  if (exact) return exact
+  const lower = name.toLowerCase()
+  return declaredTools.find((t) => t.name.toLowerCase() === lower) ?? null
 }
 
 function findDeclaredTool(
@@ -198,15 +299,12 @@ function findDeclaredTool(
   declaredTools: readonly CanonicalToolDefinition[],
 ): CanonicalToolDefinition | null {
   if (declaredTools.length === 0) return null
-  const exact = declaredTools.find((t) => t.name === canonicalName)
-  if (exact) return exact
-  const lower = canonicalName.toLowerCase()
-  const ci = declaredTools.find((t) => t.name.toLowerCase() === lower)
-  if (ci) return ci
-  const aliases = TOOL_SEMANTIC_ALIASES[lower]
+  const direct = findDeclaredToolByExactOrCi(canonicalName, declaredTools)
+  if (direct) return direct
+  const aliases = TOOL_SEMANTIC_ALIASES[canonicalName.toLowerCase()]
   if (aliases) {
     for (const alias of aliases) {
-      const found = declaredTools.find((t) => t.name.toLowerCase() === alias)
+      const found = findDeclaredToolByExactOrCi(alias, declaredTools)
       if (found) return found
     }
   }
@@ -214,18 +312,22 @@ function findDeclaredTool(
 }
 
 /**
- * INV-5: Normalizes benchmark container-absolute paths (`/app/...`, `/workspace/...`, `/testbed/...`)
- * into safe workspace-relative paths compatible with `StrictUserSandboxedFileSystem`.
+ * INV-5 & P1-3: Normalizes container-absolute paths (`/app/`, `/workspace/`, `/tmp_workspace/`,
+ * `/mnt/<vol>/`, `/tmp`), Windows backslashes/drive letters, and strips null bytes & traversal `..`.
  */
 export function normalizeWorkspacePath(rawPath: string): string {
-  const trimmed = rawPath.trim()
-  if (trimmed.length === 0) return trimmed
+  const noNull = rawPath.replace(/\0/g, '').trim()
+  if (noNull.length === 0) return ''
 
-  let next = trimmed
+  // Normalize Windows backslashes & drive prefixes (`C:\Users\...` -> `Users/...`)
+  let next = noNull.replace(/\\/g, '/').replace(/^[a-zA-Z]:\/?/, '')
+
   const match = CONTAINER_ROOT_PREFIX_RE.exec(next)
   if (match) {
     next = next.slice(match[0].length)
     if (next.length === 0) return '.'
+  } else if (next === '/tmp') {
+    return '.tmp'
   } else if (next.startsWith('/tmp/')) {
     next = `.tmp/${next.slice(5)}`
   } else if (next.startsWith('/')) {
@@ -234,10 +336,213 @@ export function normalizeWorkspacePath(rawPath: string): string {
   }
 
   const normalized = path.posix.normalize(next)
-  // Strip any leading `../` escape segments so workspace containment holds
-  const parts = normalized.split('/').filter((seg) => seg !== '' && seg !== '..')
+  const parts = normalized.split('/').filter((seg) => seg !== '' && seg !== '.' && seg !== '..')
   if (parts.length === 0) return '.'
   return parts.join('/')
+}
+
+function shrinkJsonValue(value: unknown, maxStrChars: number, maxArrayLen: number, depth = 0): unknown {
+  if (typeof value === 'string') {
+    // Strip dense control-character floods (e.g. \u0000) which 6x-amplify JSON UTF-8 size
+    const cleaned = value.length > maxStrChars ? `${value.slice(0, maxStrChars)}...[truncated]` : value
+    return cleaned.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
+  }
+  if (Array.isArray(value)) {
+    if (depth >= 8) return '[truncated]'
+    const slice = value.slice(0, maxArrayLen)
+    return slice.map((item) => shrinkJsonValue(item, maxStrChars, maxArrayLen, depth + 1))
+  }
+  if (value && typeof value === 'object') {
+    if (depth >= 8) return { _truncated: true }
+    const out: Record<string, unknown> = {}
+    const entries = Object.entries(value as Record<string, unknown>)
+    for (const [k, v] of entries.slice(0, 200)) {
+      const safeKey = k.length > 128 ? k.slice(0, 128) : k
+      out[safeKey] = shrinkJsonValue(v, maxStrChars, maxArrayLen, depth + 1)
+    }
+    return out
+  }
+  return value
+}
+
+/**
+ * P1-2: Guarantees serialized JSON object strictly satisfies `Buffer.byteLength <= maxBytes`
+ * for multi-key, deeply nested, and JSON-escape-amplified payloads.
+ */
+export function boundJsonObjectToMaxBytes(
+  obj: Record<string, unknown>,
+  maxBytes = MAX_TOOL_ARGS_BYTES,
+): string {
+  let serialized = JSON.stringify(obj)
+  if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) return serialized
+
+  const budgets: Array<[number, number]> = [
+    [32_768, 256],
+    [8_192, 128],
+    [2_048, 64],
+    [512, 32],
+    [128, 16],
+    [32, 8],
+  ]
+  for (const [strLim, arrLim] of budgets) {
+    const shrunk = shrinkJsonValue(obj, strLim, arrLim) as Record<string, unknown>
+    serialized = JSON.stringify(shrunk)
+    if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) return serialized
+  }
+
+  // Final hard key-dropping fallback for objects with hundreds of keys
+  const fallback: Record<string, unknown> = { _truncated: true }
+  for (const [k, v] of Object.entries(obj)) {
+    const safeKey = k.replace(/[\u0000-\u001f]/g, '').slice(0, 64)
+    const candidate = { ...fallback, [safeKey]: shrinkJsonValue(v, 32, 4) }
+    const nextSer = JSON.stringify(candidate)
+    if (Buffer.byteLength(nextSer, 'utf8') > maxBytes) break
+    fallback[safeKey] = candidate[safeKey]
+  }
+  return JSON.stringify(fallback)
+}
+
+function buildSafePythonHeredocCommand(code: string): string {
+  let delim = '__DSH_PY__'
+  let idx = 0
+  while (code.includes(delim)) {
+    idx++
+    delim = `__DSH_PY_${idx}__`
+  }
+  const body = code.endsWith('\n') ? code : `${code}\n`
+  return `python3 - <<'${delim}'\n${body}${delim}`
+}
+
+/**
+ * Resolves semantic tool target AND transforms special tool arguments (`str_replace_editor`
+ * command dispatch, `local-python-execute` -> `bash`, `filesystem-directory_tree` -> `glob`).
+ */
+function resolveAndTransformToolCall(
+  rawTc: TraceToolCall,
+  declaredTools: readonly CanonicalToolDefinition[],
+): { targetTool: CanonicalToolDefinition; args: Record<string, unknown> } | null {
+  if (declaredTools.length === 0) return null
+  const lowerRaw = rawTc.name.toLowerCase()
+  const parsedObj = safeParseJsonObject(rawTc.arguments)
+
+  // P0-3: Command-aware dispatch for `str_replace_editor` / `str_replace_based_edit_tool`
+  if (
+    (lowerRaw === 'str_replace_editor' || lowerRaw === 'str_replace_based_edit_tool') &&
+    !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)
+  ) {
+    const subCmd = typeof parsedObj.command === 'string' ? parsedObj.command.trim().toLowerCase() : 'str_replace'
+    const nextArgs: Record<string, unknown> = { ...parsedObj }
+    delete nextArgs.command
+
+    if (subCmd === 'view') {
+      const readTool = findDeclaredToolByExactOrCi('read', declaredTools)
+      if (!readTool) return null
+      if (Array.isArray(nextArgs.view_range) && nextArgs.view_range.length === 2) {
+        const start = Number(nextArgs.view_range[0])
+        const end = Number(nextArgs.view_range[1])
+        const props = readTool.properties ?? {}
+        if (Number.isInteger(start) && start >= 1 && Object.prototype.hasOwnProperty.call(props, 'offset')) {
+          nextArgs.offset = start
+          if (Number.isInteger(end) && end >= start && Object.prototype.hasOwnProperty.call(props, 'limit')) {
+            nextArgs.limit = end - start + 1
+          }
+        }
+      }
+      delete nextArgs.view_range
+      return { targetTool: readTool, args: nextArgs }
+    }
+
+    if (subCmd === 'create') {
+      const writeTool = findDeclaredToolByExactOrCi('write', declaredTools)
+      if (!writeTool) return null
+      if ('file_text' in nextArgs && !('content' in nextArgs)) {
+        nextArgs.content = nextArgs.file_text
+        delete nextArgs.file_text
+      }
+      return { targetTool: writeTool, args: nextArgs }
+    }
+
+    if (subCmd === 'undo_edit') {
+      return null
+    }
+
+    // `str_replace` / `insert` -> `edit`
+    const editTool = findDeclaredToolByExactOrCi('edit', declaredTools)
+    if (!editTool) return null
+    if ('old_str' in nextArgs && !('old_string' in nextArgs)) {
+      nextArgs.old_string = nextArgs.old_str
+      delete nextArgs.old_str
+    }
+    if ('new_str' in nextArgs && !('new_string' in nextArgs)) {
+      nextArgs.new_string = nextArgs.new_str
+      delete nextArgs.new_str
+    }
+    if (!('old_string' in nextArgs)) nextArgs.old_string = ''
+    if (!('new_string' in nextArgs)) nextArgs.new_string = ''
+    delete nextArgs.insert_line
+    return { targetTool: editTool, args: nextArgs }
+  }
+
+  // P1-7: MCP `filesystem-edit_file` (`{ path, edits: [{ oldText, newText }] }`) -> DSH `edit`
+  if (lowerRaw === 'filesystem-edit_file' && !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)) {
+    const editTool = findDeclaredToolByExactOrCi('edit', declaredTools)
+    if (!editTool) return null
+    const editsArr = Array.isArray(parsedObj.edits) ? parsedObj.edits : []
+    const firstEdit = editsArr[0] && typeof editsArr[0] === 'object' ? (editsArr[0] as Record<string, unknown>) : null
+    if (!firstEdit) return null
+    const oldStr = typeof firstEdit.oldText === 'string' ? firstEdit.oldText : typeof firstEdit.old_string === 'string' ? firstEdit.old_string : ''
+    const newStr = typeof firstEdit.newText === 'string' ? firstEdit.newText : typeof firstEdit.new_string === 'string' ? firstEdit.new_string : ''
+    const nextArgs: Record<string, unknown> = {
+      path: typeof parsedObj.path === 'string' ? parsedObj.path : '',
+      old_string: oldStr,
+      new_string: newStr,
+    }
+    return { targetTool: editTool, args: nextArgs }
+  }
+
+  // P1-7: `local-python-execute` (`{ code }`) -> `bash` heredoc execution
+  if (lowerRaw === 'local-python-execute' && !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)) {
+    const bashTool = findDeclaredToolByExactOrCi('bash', declaredTools)
+    if (!bashTool) return null
+    const code = typeof parsedObj.code === 'string' ? parsedObj.code : ''
+    return { targetTool: bashTool, args: { command: buildSafePythonHeredocCommand(code) } }
+  }
+
+  // P1-7: `filesystem-directory_tree` / `filesystem-list_*` -> `glob`
+  if (
+    (lowerRaw === 'filesystem-directory_tree' ||
+      lowerRaw === 'filesystem-list_directory' ||
+      lowerRaw === 'filesystem-list_allowed_directories') &&
+    !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)
+  ) {
+    const globTool = findDeclaredToolByExactOrCi('glob', declaredTools)
+    if (!globTool) return null
+    const nextArgs: Record<string, unknown> = { pattern: '**/*' }
+    if (typeof parsedObj.path === 'string' && parsedObj.path.trim().length > 0) {
+      nextArgs.path = parsedObj.path
+    }
+    return { targetTool: globTool, args: nextArgs }
+  }
+
+  const targetTool = findDeclaredTool(rawTc.name, declaredTools)
+  if (!targetTool) return null
+  return { targetTool, args: parsedObj }
+}
+
+/**
+ * Checks if a trace has at least one tool call compatible with the caller's `declaredTools`.
+ */
+export function traceHasCompatibleTools(
+  trace: NativeTrace,
+  declaredTools: readonly CanonicalToolDefinition[],
+): boolean {
+  if (declaredTools.length === 0) return true
+  for (const step of trace.steps) {
+    for (const tc of step.toolCalls) {
+      if (resolveAndTransformToolCall(tc, declaredTools) !== null) return true
+    }
+  }
+  return false
 }
 
 /**
@@ -256,31 +561,23 @@ export function adaptStepToolCalls(params: {
   const adapted: CanonicalToolCall[] = []
   for (let i = 0; i < step.toolCalls.length; i++) {
     const rawTc = step.toolCalls[i]!
-    const targetTool = findDeclaredTool(rawTc.name, declaredTools)
-    if (!targetTool) continue
+    const resolved = resolveAndTransformToolCall(rawTc, declaredTools)
+    if (!resolved) continue
 
-    const parsedObj = safeParseJsonObject(rawTc.arguments)
+    const { targetTool, args } = resolved
     const lowerRaw = rawTc.name.toLowerCase()
     const lowerTarget = targetTool.name.toLowerCase()
 
-    if (normalizeContainerPaths && (FILE_TOOL_NAMES.has(lowerRaw) || FILE_TOOL_NAMES.has(lowerTarget))) {
-      for (const key of Object.keys(parsedObj)) {
-        if (PATH_ARG_KEYS.has(key) && typeof parsedObj[key] === 'string') {
-          parsedObj[key] = normalizeWorkspacePath(parsedObj[key] as string)
+    if (normalizeContainerPaths && (PATH_NORMALIZED_TOOLS.has(lowerRaw) || PATH_NORMALIZED_TOOLS.has(lowerTarget))) {
+      for (const key of Object.keys(args)) {
+        if (PATH_ARG_KEYS.has(key) && typeof args[key] === 'string') {
+          args[key] = normalizeWorkspacePath(args[key] as string)
         }
       }
     }
 
-    const adaptedArgsObj = adaptToolCallArgs(targetTool.name, parsedObj, declaredTools)
-    let serialized = JSON.stringify(adaptedArgsObj)
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_TOOL_ARGS_BYTES) {
-      // Bound extreme recorded file payloads safely while remaining valid JSON
-      const boundedObj: Record<string, unknown> = {}
-      for (const [k, v] of Object.entries(adaptedArgsObj)) {
-        boundedObj[k] = typeof v === 'string' && v.length > 65_536 ? `${v.slice(0, 65_536)}\n...[truncated]` : v
-      }
-      serialized = JSON.stringify(boundedObj)
-    }
+    const adaptedArgsObj = adaptToolCallArgs(targetTool.name, args, declaredTools)
+    const serialized = boundJsonObjectToMaxBytes(adaptedArgsObj, MAX_TOOL_ARGS_BYTES)
 
     adapted.push({
       id: `${callIdPrefix}_${i}`,
@@ -315,7 +612,7 @@ function buildJobOutputToolCall(
 
 function computeStatelessSessionKey(canonical: CanonicalRequest): string {
   const firstUser = canonical.messages.find(
-    (m) => m.role === 'user' && !SYSTEM_INJECTED_USER_RE.test(m.content.trim()),
+    (m) => m.role === 'user' && !isSystemInjectedUserMessage(m.content),
   )
   const toolSig = canonical.tools
     .map((t) => t.name)
@@ -325,10 +622,20 @@ function computeStatelessSessionKey(canonical: CanonicalRequest): string {
   return `fp:${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24)}`
 }
 
+/**
+ * P0-2 & P1-6: Checks whether the latest non-system-injected message is a genuine user follow-up.
+ * Skips trailing DSH `<system-reminder>` / time-context / compaction-checkpoint / job-settlement notices.
+ */
 function isFreshUserFollowUp(messages: readonly CanonicalMessage[]): boolean {
-  const last = messages[messages.length - 1]
-  if (!last || last.role !== 'user') return false
-  return !SYSTEM_INJECTED_USER_RE.test(last.content.trim())
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m) continue
+    if (m.role === 'user' && isSystemInjectedUserMessage(m.content)) {
+      continue
+    }
+    return m.role === 'user'
+  }
+  return false
 }
 
 function pickLastTextContent(trace: NativeTrace): { reasoning: string; content: string } {
@@ -344,13 +651,22 @@ function pickLastTextContent(trace: NativeTrace): { reasoning: string; content: 
   }
 }
 
+function validatePositiveFiniteBound(value: number | undefined, fallback: number, min: number, name: string): number {
+  if (value === undefined) return fallback
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
+    throw new RangeError(`Invalid SessionStoreConfig.${name} (${value}): expected finite number >= ${min}`)
+  }
+  return Math.floor(value)
+}
+
 interface SessionState {
   readonly sessionKey: string
   trace: NativeTrace
-  boundTagRunId: string | null
+  readonly consumedTagKeys: Set<string>
   stepCursor: number
   completed: boolean
   chainCount: number
+  pendingJobId: string | null
   jobWaitPollsForStep: number
   lastActiveMs: number
 }
@@ -392,11 +708,20 @@ export class SessionCursorStore {
     private readonly catalog: TraceCatalog,
     config: SessionStoreConfig = {},
   ) {
-    this.maxSessions = Math.max(16, Math.floor(config.maxSessions ?? DEFAULT_MAX_SESSIONS))
-    this.ttlMs = Math.max(1_000, Math.floor(config.ttlMs ?? DEFAULT_TTL_MS))
-    this.maxJobWaitPolls = Math.max(1, Math.floor(config.maxJobWaitPolls ?? DEFAULT_MAX_JOB_WAIT_POLLS))
+    this.maxSessions = validatePositiveFiniteBound(config.maxSessions, DEFAULT_MAX_SESSIONS, 16, 'maxSessions')
+    this.ttlMs = validatePositiveFiniteBound(config.ttlMs, DEFAULT_TTL_MS, 1_000, 'ttlMs')
+    this.maxJobWaitPolls = validatePositiveFiniteBound(
+      config.maxJobWaitPolls,
+      DEFAULT_MAX_JOB_WAIT_POLLS,
+      1,
+      'maxJobWaitPolls',
+    )
+    const seedVal = config.seed ?? 20261231
+    if (typeof seedVal !== 'number' || !Number.isFinite(seedVal)) {
+      throw new RangeError(`Invalid SessionStoreConfig.seed (${seedVal}): expected finite number`)
+    }
     this.normalizeContainerPaths = config.normalizeContainerPaths !== false
-    this.rng = createMulberry32(config.seed ?? 20261231)
+    this.rng = createMulberry32(seedVal)
   }
 
   get activeSessionCount(): number {
@@ -435,7 +760,6 @@ export class SessionCursorStore {
         this.sessions.delete(key)
         this.sessionsEvicted++
       } else {
-        // Because LRU maintains ascending lastActiveMs order, first non-expired stops scan
         break
       }
     }
@@ -472,12 +796,24 @@ export class SessionCursorStore {
     this.sessions.set(state.sessionKey, state)
   }
 
+  private drawCompatibleTrace(canonical: CanonicalRequest, excludeTraceId?: string): NativeTrace {
+    const requireTools = canonical.tools.length > 0
+    return this.catalog.drawWeightedTrace(this.rng, {
+      excludeTraceId,
+      requireTools,
+      ...(requireTools
+        ? { predicate: (tr: NativeTrace) => traceHasCompatibleTools(tr, canonical.tools) }
+        : {}),
+    })
+  }
+
   /**
    * Synchronously resolves and advances the replay state machine for one LLM call.
    */
   resolveTurn(headers: IncomingHttpHeaders, canonical: CanonicalRequest): ResolvedReplayTurn {
     const nowMs = Date.now()
     const explicitTag = extractExplicitTag(canonical.messages)
+    const explicitTagKey = explicitTag ? `${explicitTag.traceId}|${explicitTag.runId}` : null
     const headerSessionId = extractSessionIdHeader(headers)
 
     // Stateless one-shot pure-chat request (no x-session-id, no [TRACE|...], no tools, no assistant/tool history)
@@ -525,9 +861,7 @@ export class SessionCursorStore {
         }
         trace = matched
       } else {
-        trace = this.catalog.drawWeightedTrace(this.rng, {
-          requireTools: canonical.tools.length > 0,
-        })
+        trace = this.drawCompatibleTrace(canonical)
       }
       // If a stateless or post-restart request already carries prior assistant/tool turns,
       // align the initial cursor cleanly instead of replaying step 0.
@@ -537,24 +871,24 @@ export class SessionCursorStore {
         const priorTools = canonical.messages.filter((m) => m.role === 'tool').length
         initialCursor = Math.min(Math.max(priorAsst, priorTools > 0 ? 1 : 0), Math.max(0, trace.steps.length - 1))
       }
+      const consumedTagKeys = new Set<string>()
+      if (explicitTagKey) consumedTagKeys.add(explicitTagKey)
       state = {
         sessionKey,
         trace,
-        boundTagRunId: explicitTag?.runId ?? null,
+        consumedTagKeys,
         stepCursor: initialCursor,
         completed: false,
         chainCount: 0,
+        pendingJobId: null,
         jobWaitPollsForStep: 0,
         lastActiveMs: nowMs,
       }
       this.sessionsCreated++
       this.putSession(state, nowMs)
     } else {
-      // Case 2: Existing session — check explicit tag switch (multi-turn driver sending Turn N+1 tag)
-      if (
-        explicitTag &&
-        (explicitTag.traceId !== state.trace.id || explicitTag.runId !== state.boundTagRunId)
-      ) {
+      // Case 2 (P0-1 fixed): Existing session — ONLY switch on a NEVER-CONSUMED explicit tag!
+      if (explicitTag && explicitTagKey && !state.consumedTagKeys.has(explicitTagKey)) {
         const nextTrace = this.catalog.getTrace(explicitTag.traceId)
         if (!nextTrace) {
           return {
@@ -565,22 +899,20 @@ export class SessionCursorStore {
           }
         }
         state.trace = nextTrace
-        state.boundTagRunId = explicitTag.runId
+        state.consumedTagKeys.add(explicitTagKey)
         state.stepCursor = 0
         state.completed = false
+        state.pendingJobId = null
         state.jobWaitPollsForStep = 0
         state.chainCount++
         this.sessionChainsTotal++
       } else if (state.completed && isFreshUserFollowUp(canonical.messages)) {
-        // Case 3 (INV-6): Natural multi-turn user follow-up after previous trace finished
-        const nextTrace = this.catalog.drawWeightedTrace(this.rng, {
-          excludeTraceId: state.trace.id,
-          requireTools: canonical.tools.length > 0,
-        })
+        // Case 3 (INV-6, P0-2 & P1-6 fixed): Natural multi-turn user follow-up after previous trace finished
+        const nextTrace = this.drawCompatibleTrace(canonical, state.trace.id)
         state.trace = nextTrace
-        state.boundTagRunId = explicitTag?.runId ?? null
         state.stepCursor = 0
         state.completed = false
+        state.pendingJobId = null
         state.jobWaitPollsForStep = 0
         state.chainCount++
         this.sessionChainsTotal++
@@ -588,41 +920,51 @@ export class SessionCursorStore {
         // Stateless fingerprint caller starting a brand-new conversation with identical prompt
         state.stepCursor = 0
         state.completed = false
+        state.pendingJobId = null
         state.jobWaitPollsForStep = 0
       }
-      // Note (INV-3): When `state.completed === false` and no new explicit tag arrived,
+      // Note (INV-3): When `state.completed === false` and no new unconsumed explicit tag arrived,
       // even if `canonical.messages` shrank due to DSH context compaction, we NEVER rewind `state.stepCursor`!
     }
 
-    // Case 4 (INV-4): Check for DSH native background job move in trailing tool outputs
-    const pendingJobId = detectPendingBackgroundJobId(canonical.messages)
-    if (pendingJobId && !state.completed) {
-      if (state.jobWaitPollsForStep < this.maxJobWaitPolls) {
-        const pollIdx = state.jobWaitPollsForStep
-        const callId = `call_job_${crypto.createHash('sha1').update(`${sessionKey}|${state.chainCount}|${state.stepCursor}|${pollIdx}`).digest('hex').slice(0, 12)}`
-        const jobToolCall = buildJobOutputToolCall(pendingJobId, callId, canonical.tools)
-        if (jobToolCall) {
-          state.jobWaitPollsForStep++
-          this.jobWaitPollsEmitted++
-          return {
-            kind: 'turn',
-            sessionKey,
-            trace: state.trace,
-            stepIndex: state.stepCursor,
-            isJobWaitPoll: true,
-            reasoning: `Command moved to background job ${pendingJobId}; awaiting completion via job_output (poll ${state.jobWaitPollsForStep}/${this.maxJobWaitPolls}).`,
-            content: '',
-            toolCalls: [jobToolCall],
+    // Case 4 (INV-4, P0-2 & P0-4 fixed): Real DSH background job wait state machine
+    if (!state.completed) {
+      const bgCheck = detectPendingBackgroundJob(canonical.messages, state.pendingJobId)
+      if (bgCheck.jobId) {
+        if (state.jobWaitPollsForStep < this.maxJobWaitPolls) {
+          const pollIdx = state.jobWaitPollsForStep
+          const callId = `call_job_${crypto
+            .createHash('sha1')
+            .update(`${sessionKey}|${state.chainCount}|${state.stepCursor}|${pollIdx}`)
+            .digest('hex')
+            .slice(0, 12)}`
+          const jobToolCall = buildJobOutputToolCall(bgCheck.jobId, callId, canonical.tools)
+          if (jobToolCall) {
+            state.pendingJobId = bgCheck.jobId
+            state.jobWaitPollsForStep++
+            this.jobWaitPollsEmitted++
+            return {
+              kind: 'turn',
+              sessionKey,
+              trace: state.trace,
+              stepIndex: state.stepCursor,
+              isJobWaitPoll: true,
+              reasoning: `Background job ${bgCheck.jobId} still running; awaiting completion via job_output (poll ${state.jobWaitPollsForStep}/${this.maxJobWaitPolls}).`,
+              content: '',
+              toolCalls: [jobToolCall],
+            }
           }
         }
+        // Poll limit reached or caller doesn't declare `job_output` -> clear & continue forward
+        state.pendingJobId = null
+        state.jobWaitPollsForStep = 0
+      } else {
+        state.pendingJobId = null
+        state.jobWaitPollsForStep = 0
       }
-      // Max poll ceiling reached or caller doesn't declare `job_output` -> reset & continue forward
-      state.jobWaitPollsForStep = 0
-    } else {
-      state.jobWaitPollsForStep = 0
     }
 
-    // Case 5 (INV-1 + INV-5): Advance cursor through recorded steps, filtering undeclared tools cleanly
+    // Case 5 (INV-1 + INV-5 + P2-5): Advance cursor through recorded steps
     const totalSteps = state.trace.steps.length
     const hashPrefix = crypto
       .createHash('sha1')
@@ -647,7 +989,6 @@ export class SessionCursorStore {
       }
 
       if (adaptedCalls.length > 0) {
-        // Emit this step's valid declared tool calls
         return {
           kind: 'turn',
           sessionKey,
@@ -661,16 +1002,19 @@ export class SessionCursorStore {
         }
       }
 
-      // If step originally intended tool calls ONLY (no surviving tools), skip ahead unless we're on the final step
       const isLastStep = idx === totalSteps - 1
       if (rawCount > 0 && !isLastStep) {
+        // Step originally intended tool calls ONLY (all filtered out) -> skip to next surviving step
         continue
       }
 
-      // Pure text / stop step (or final step of trace)
+      // Pure text stop step: P2-5 ONLY mark `state.completed = true` on the final step so multi-turn
+      // recorded traces with intermediate text stops continue naturally on subsequent user turns!
       const content =
         step.content.trim().length > 0 ? step.content : pickLastTextContent(state.trace).content
-      state.completed = true
+      if (isLastStep) {
+        state.completed = true
+      }
       return {
         kind: 'turn',
         sessionKey,

@@ -1,0 +1,22 @@
+services:
+  mock-llm:
+    build: .
+    image: dinkerlay/mock-llm:latest
+    container_name: mock-llm
+    restart: unless-stopped
+    ports:
+      - "4900:4900"
+    environment:
+      MOCK_LLM_HOST: "0.0.0.0"
+      MOCK_LLM_PORT: "4900"
+      MOCK_LLM_MODEL: "${MOCK_LLM_MODEL:-mock-llm-v1}"
+      MOCK_LLM_TOK_PER_SEC: "${MOCK_LLM_TOK_PER_SEC:-200}"
+      MOCK_LLM_TTFT_MS: "${MOCK_LLM_TTFT_MS:-320}"
+      MOCK_LLM_PROFILE: "${MOCK_LLM_PROFILE:-balanced}"
+      # Optional: select specific datasets or categories:
+      # MOCK_LLM_DATASETS: "convfinqa,scicode,bigcodebench,design2code,hotpotqa"
+      # MOCK_LLM_CATEGORIES: "swe-repo,finance,search-synthesis"
+      # MOCK_LLM_WEIGHTS: "finance=0.35,swe-repo=0.25,frontend=0.2,search-synthesis=0.2"
+    volumes:
+      - ./data:/app/data
+      - ./cassettes:/app/cassettes

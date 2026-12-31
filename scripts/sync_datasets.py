@@ -2027,17 +2027,57 @@ def extract_patched_files(diff_text: str) -> list[str]:
     return list(dict.fromkeys(files))
 
 
-def build_swe_test_command(repo: str, fail_to_pass: list[str]) -> str:
+def build_swe_test_command(repo: str, fail_to_pass: list[str], test_patch: str = "") -> str | None:
     if repo == "django/django":
-        # Django uses tests/runtests.py with dotted module labels; derive test files from test_patch fallback
-        return "PYTHONPATH=. python3 -m pytest -q"
+        test_files = extract_patched_files(test_patch)
+        mods = [
+            f.removeprefix("tests/").removesuffix(".py").replace("/", ".")
+            for f in test_files
+            if f.startswith("tests/") and f.endswith(".py")
+        ]
+        if not mods:
+            return None
+        return f"PYTHONPATH=. python3 tests/runtests.py --parallel=1 -v 0 {' '.join(shlex.quote(m) for m in mods[:2])}"
+    if repo == "sympy/sympy":
+        tfiles = [f for f in extract_patched_files(test_patch) if f.endswith(".py")]
+        if not tfiles:
+            return None
+        kexpr = " or ".join(str(t) for t in fail_to_pass[:6])
+        return f"PYTHONPATH=src:. python3 -m pytest -q {' '.join(shlex.quote(f) for f in tfiles[:2])} -k {shlex.quote(kexpr)}"
+    py_path = "." if repo == "pytest-dev/pytest" else "src:."
     targets = " ".join(shlex.quote(str(t)) for t in fail_to_pass[:6])
-    return f"PYTHONPATH=. python3 -m pytest -q {targets}"
+    return f"PYTHONPATH={py_path} python3 -m pytest -q {targets}"
 
 
 def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, workers: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows = fetch_hf_rows("princeton-nlp/SWE-bench_Verified", "default", "test", limit=500, cache_dir=cache_dir)
-    pure_rows = [r for r in rows if r.get("repo") in PURE_PY_SWE_REPOS][:limit]
+    # Interleave newest commits across all pure-Python repos so modern Python 3.11+ tasks across
+    # sympy, xarray, seaborn, requests, pytest, etc. are probed instead of only the oldest Django rows.
+    repo_priority = [
+        "sympy/sympy",
+        "pydata/xarray",
+        "mwaskom/seaborn",
+        "psf/requests",
+        "pytest-dev/pytest",
+        "pallets/flask",
+        "pylint-dev/pylint",
+        "sphinx-doc/sphinx",
+        "django/django",
+    ]
+    by_repo: dict[str, list[dict[str, Any]]] = {r: [] for r in repo_priority}
+    for row in rows:
+        repo = str(row.get("repo") or "")
+        if repo in by_repo:
+            by_repo[repo].append(row)
+    for lst in by_repo.values():
+        lst.reverse()  # newest issue/PR numbers first!
+    interleaved: list[dict[str, Any]] = []
+    max_len = max((len(v) for v in by_repo.values()), default=0)
+    for i in range(max_len):
+        for repo in repo_priority:
+            if i < len(by_repo[repo]):
+                interleaved.append(by_repo[repo][i])
+    pure_rows = interleaved[: min(len(interleaved), max(limit, 160))]
 
     available_mirrors = {
         p.name.removesuffix(".git").replace("__", "/")
@@ -2072,19 +2112,9 @@ def sync_swe_bench_verified(limit: int, cache_dir: Path, swe_repos_dir: Path, wo
         if not f2p or not patch or not test_patch:
             return None, "missing-patch-or-f2p", 0
 
-        if repo == "django/django":
-            # Extract test module names for Django's tests/runtests.py
-            test_files = extract_patched_files(test_patch)
-            mods = [
-                f.removeprefix("tests/").removesuffix(".py").replace("/", ".")
-                for f in test_files
-                if f.startswith("tests/") and f.endswith(".py")
-            ]
-            if not mods:
-                return None, "django:no-test-mod", 0
-            test_cmd = f"PYTHONPATH=. python3 tests/runtests.py --parallel=1 -v 0 {' '.join(shlex.quote(m) for m in mods[:2])}"
-        else:
-            test_cmd = build_swe_test_command(repo, f2p)
+        test_cmd = build_swe_test_command(repo, f2p, test_patch)
+        if not test_cmd:
+            return None, f"{repo}:no-test-target", 0
 
         mirror = swe_repos_dir / f"{repo.replace('/', '__')}.git"
         pre_rc = 0

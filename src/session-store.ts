@@ -37,11 +37,11 @@ export const MAX_TOOL_ARGS_BYTES = 256 * 1024
 const TRACE_TAG_RE = /\[TRACE\|([^|\]]+)\|([a-zA-Z0-9._-]+)\]/
 const LEGACY_TAG_RE = /\[(?:MOCK|WORK|BENCH)\|([^|\]]+)\|([a-zA-Z0-9._-]+)(?:\|[^|\]]+)?(?:\|(\d+))?\]/
 
-// INV-4: Strictly anchored to real `@deepseek-ai/dsh-tool-bash` & `@deepseek-ai/dsh-tool-jobs` output formats
+// INV-4 & R2-P1-1: Strictly anchored to real `@deepseek-ai/dsh-tool-bash` & `@deepseek-ai/dsh-tool-jobs` output formats
 const BG_JOB_START_RE =
   /\[still running after [^\]]*?;\s*moved to background job\s+([a-zA-Z0-9._:-]+)\]|^started background job\s+([a-zA-Z0-9._:-]+)(?:\s|$)/im
-const JOB_RUNNING_STATUS_RE = /\[status:\s*(?:running|stopping)\]/i
-const JOB_TERMINAL_STATUS_RE = /\[status:\s*(?:completed|failed|killed|exited|cancelled|error)\]/i
+const JOB_RUNNING_STATUS_RE = /\[status:\s*(?:running|stopping)(?:\s*,[^\]]*)?\]/i
+const JOB_TERMINAL_STATUS_RE = /\[status:\s*(?:completed|failed|killed|exited|cancelled|error)(?:\s*,[^\]]*)?\]/i
 
 // INV-2: Purposes that represent main agent turns (any OTHER non-empty `x-dsh-purpose` is auxiliary!)
 const MAIN_CONVERSATION_PURPOSES = new Set([
@@ -54,10 +54,10 @@ const MAIN_CONVERSATION_PURPOSES = new Set([
   'default',
 ])
 
-// P0-2 & P1-6: Upstream DSH system-injected `role: "user"` messages that must NOT be mistaken for
+// P0-2, P1-6 & R2-P1-2: Upstream DSH system-injected `role: "user"` messages that must NOT be mistaken for
 // human follow-up prompts or break trailing tool-result inspection.
 const SYSTEM_INJECTED_USER_RE =
-  /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing turn\b|This is an automatically generated checkpoint\b|<compacted-summary>|background job\s+(?:[a-zA-Z0-9._:-]+\s*\([^)]*\)\s*finished|ended;\s*use job_list\b))/i
+  /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing turn\b|This is an automatically generated checkpoint\b|<compacted-summary>|background job\s+(?:[a-zA-Z0-9._:-]+(?:\s+\([^\r\n]+\)\s+finished\b|\r?\n(?:\[notice truncated\]\r?\n)?Done;\s*job_output\.)|ended;\s*use job_list\b))/i
 
 const CONTAINER_ROOT_PREFIX_RE =
   /^\/(?:app|workspace|tmp_workspace|testbed|repo|project|mnt\/[^/]+|home\/[a-zA-Z0-9._-]+\/(?:workspace|app|project)|root\/(?:workspace|app))(\/|$)/i
@@ -416,6 +416,8 @@ function buildSafePythonHeredocCommand(code: string): string {
 /**
  * Resolves semantic tool target AND transforms special tool arguments (`str_replace_editor`
  * command dispatch, `local-python-execute` -> `bash`, `filesystem-directory_tree` -> `glob`).
+ *
+ * R2-P1-3: Checks target tool eligibility BEFORE calling `JSON.parse` on `rawTc.arguments`.
  */
 function resolveAndTransformToolCall(
   rawTc: TraceToolCall,
@@ -423,19 +425,26 @@ function resolveAndTransformToolCall(
 ): { targetTool: CanonicalToolDefinition; args: Record<string, unknown> } | null {
   if (declaredTools.length === 0) return null
   const lowerRaw = rawTc.name.toLowerCase()
-  const parsedObj = safeParseJsonObject(rawTc.arguments)
+
+  // Fast path: direct match declared by caller (only parse after match is confirmed)
+  const directTool = findDeclaredToolByExactOrCi(rawTc.name, declaredTools)
+  if (directTool) {
+    return { targetTool: directTool, args: safeParseJsonObject(rawTc.arguments) }
+  }
 
   // P0-3: Command-aware dispatch for `str_replace_editor` / `str_replace_based_edit_tool`
-  if (
-    (lowerRaw === 'str_replace_editor' || lowerRaw === 'str_replace_based_edit_tool') &&
-    !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)
-  ) {
+  if (lowerRaw === 'str_replace_editor' || lowerRaw === 'str_replace_based_edit_tool') {
+    const readTool = findDeclaredToolByExactOrCi('read', declaredTools)
+    const writeTool = findDeclaredToolByExactOrCi('write', declaredTools)
+    const editTool = findDeclaredToolByExactOrCi('edit', declaredTools)
+    if (!readTool && !writeTool && !editTool) return null
+
+    const parsedObj = safeParseJsonObject(rawTc.arguments)
     const subCmd = typeof parsedObj.command === 'string' ? parsedObj.command.trim().toLowerCase() : 'str_replace'
     const nextArgs: Record<string, unknown> = { ...parsedObj }
     delete nextArgs.command
 
     if (subCmd === 'view') {
-      const readTool = findDeclaredToolByExactOrCi('read', declaredTools)
       if (!readTool) return null
       if (Array.isArray(nextArgs.view_range) && nextArgs.view_range.length === 2) {
         const start = Number(nextArgs.view_range[0])
@@ -453,7 +462,6 @@ function resolveAndTransformToolCall(
     }
 
     if (subCmd === 'create') {
-      const writeTool = findDeclaredToolByExactOrCi('write', declaredTools)
       if (!writeTool) return null
       if ('file_text' in nextArgs && !('content' in nextArgs)) {
         nextArgs.content = nextArgs.file_text
@@ -467,7 +475,6 @@ function resolveAndTransformToolCall(
     }
 
     // `str_replace` / `insert` -> `edit`
-    const editTool = findDeclaredToolByExactOrCi('edit', declaredTools)
     if (!editTool) return null
     if ('old_str' in nextArgs && !('old_string' in nextArgs)) {
       nextArgs.old_string = nextArgs.old_str
@@ -484,14 +491,25 @@ function resolveAndTransformToolCall(
   }
 
   // P1-7: MCP `filesystem-edit_file` (`{ path, edits: [{ oldText, newText }] }`) -> DSH `edit`
-  if (lowerRaw === 'filesystem-edit_file' && !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)) {
+  if (lowerRaw === 'filesystem-edit_file') {
     const editTool = findDeclaredToolByExactOrCi('edit', declaredTools)
     if (!editTool) return null
+    const parsedObj = safeParseJsonObject(rawTc.arguments)
     const editsArr = Array.isArray(parsedObj.edits) ? parsedObj.edits : []
     const firstEdit = editsArr[0] && typeof editsArr[0] === 'object' ? (editsArr[0] as Record<string, unknown>) : null
     if (!firstEdit) return null
-    const oldStr = typeof firstEdit.oldText === 'string' ? firstEdit.oldText : typeof firstEdit.old_string === 'string' ? firstEdit.old_string : ''
-    const newStr = typeof firstEdit.newText === 'string' ? firstEdit.newText : typeof firstEdit.new_string === 'string' ? firstEdit.new_string : ''
+    const oldStr =
+      typeof firstEdit.oldText === 'string'
+        ? firstEdit.oldText
+        : typeof firstEdit.old_string === 'string'
+          ? firstEdit.old_string
+          : ''
+    const newStr =
+      typeof firstEdit.newText === 'string'
+        ? firstEdit.newText
+        : typeof firstEdit.new_string === 'string'
+          ? firstEdit.new_string
+          : ''
     const nextArgs: Record<string, unknown> = {
       path: typeof parsedObj.path === 'string' ? parsedObj.path : '',
       old_string: oldStr,
@@ -501,22 +519,23 @@ function resolveAndTransformToolCall(
   }
 
   // P1-7: `local-python-execute` (`{ code }`) -> `bash` heredoc execution
-  if (lowerRaw === 'local-python-execute' && !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)) {
+  if (lowerRaw === 'local-python-execute') {
     const bashTool = findDeclaredToolByExactOrCi('bash', declaredTools)
     if (!bashTool) return null
+    const parsedObj = safeParseJsonObject(rawTc.arguments)
     const code = typeof parsedObj.code === 'string' ? parsedObj.code : ''
     return { targetTool: bashTool, args: { command: buildSafePythonHeredocCommand(code) } }
   }
 
   // P1-7: `filesystem-directory_tree` / `filesystem-list_*` -> `glob`
   if (
-    (lowerRaw === 'filesystem-directory_tree' ||
-      lowerRaw === 'filesystem-list_directory' ||
-      lowerRaw === 'filesystem-list_allowed_directories') &&
-    !findDeclaredToolByExactOrCi(rawTc.name, declaredTools)
+    lowerRaw === 'filesystem-directory_tree' ||
+    lowerRaw === 'filesystem-list_directory' ||
+    lowerRaw === 'filesystem-list_allowed_directories'
   ) {
     const globTool = findDeclaredToolByExactOrCi('glob', declaredTools)
     if (!globTool) return null
+    const parsedObj = safeParseJsonObject(rawTc.arguments)
     const nextArgs: Record<string, unknown> = { pattern: '**/*' }
     if (typeof parsedObj.path === 'string' && parsedObj.path.trim().length > 0) {
       nextArgs.path = parsedObj.path
@@ -526,17 +545,65 @@ function resolveAndTransformToolCall(
 
   const targetTool = findDeclaredTool(rawTc.name, declaredTools)
   if (!targetTool) return null
-  return { targetTool, args: parsedObj }
+  return { targetTool, args: safeParseJsonObject(rawTc.arguments) }
 }
 
 /**
- * Checks if a trace has at least one tool call compatible with the caller's `declaredTools`.
+ * R2-P1-3: Checks if a trace has at least one tool call compatible with `declaredTools`
+ * in O(unique toolNames) with ZERO `JSON.parse` overhead for unmatched or directly matched toolsets.
  */
 export function traceHasCompatibleTools(
   trace: NativeTrace,
   declaredTools: readonly CanonicalToolDefinition[],
+  declaredLowerSet?: ReadonlySet<string>,
 ): boolean {
   if (declaredTools.length === 0) return true
+  const declaredLower = declaredLowerSet ?? new Set(declaredTools.map((t) => t.name.toLowerCase()))
+
+  // Fast O(|trace.toolNames|) path using precomputed unique tool names (zero JSON.parse)
+  const namesToCheck = trace.toolNames
+  if (namesToCheck.length > 0) {
+    let needsArgInspection = false
+    for (const rawName of namesToCheck) {
+      const lower = rawName.toLowerCase()
+      if (declaredLower.has(lower)) return true
+      if (lower === 'str_replace_editor' || lower === 'str_replace_based_edit_tool') {
+        if (declaredLower.has('read') || declaredLower.has('write') || declaredLower.has('edit')) {
+          needsArgInspection = true
+        }
+        continue
+      }
+      if (lower === 'filesystem-edit_file') {
+        if (declaredLower.has('edit')) {
+          needsArgInspection = true
+        }
+        continue
+      }
+      const aliases = TOOL_SEMANTIC_ALIASES[lower]
+      if (aliases && aliases.some((a) => declaredLower.has(a))) {
+        return true
+      }
+    }
+    if (!needsArgInspection) return false
+
+    // Only inspect argument-dependent tools (`str_replace_editor` / `filesystem-edit_file`)
+    for (const step of trace.steps) {
+      for (const tc of step.toolCalls) {
+        const lower = tc.name.toLowerCase()
+        if (
+          lower !== 'str_replace_editor' &&
+          lower !== 'str_replace_based_edit_tool' &&
+          lower !== 'filesystem-edit_file'
+        ) {
+          continue
+        }
+        if (resolveAndTransformToolCall(tc, declaredTools) !== null) return true
+      }
+    }
+    return false
+  }
+
+  // Fallback for synthetically constructed traces that omitted `toolNames`
   for (const step of trace.steps) {
     for (const tc of step.toolCalls) {
       if (resolveAndTransformToolCall(tc, declaredTools) !== null) return true
@@ -798,11 +865,12 @@ export class SessionCursorStore {
 
   private drawCompatibleTrace(canonical: CanonicalRequest, excludeTraceId?: string): NativeTrace {
     const requireTools = canonical.tools.length > 0
+    const declaredLower = requireTools ? new Set(canonical.tools.map((t) => t.name.toLowerCase())) : undefined
     return this.catalog.drawWeightedTrace(this.rng, {
       excludeTraceId,
       requireTools,
       ...(requireTools
-        ? { predicate: (tr: NativeTrace) => traceHasCompatibleTools(tr, canonical.tools) }
+        ? { predicate: (tr: NativeTrace) => traceHasCompatibleTools(tr, canonical.tools, declaredLower) }
         : {}),
     })
   }

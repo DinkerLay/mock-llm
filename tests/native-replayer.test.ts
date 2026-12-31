@@ -905,3 +905,110 @@ test('C5 Regression (P1-1, P2-1, P2-5): upstream DSH auxiliary purposes, NaN sto
   }
   assert.equal(store.getStats().sessionChainsTotal, 0)
 })
+
+import {
+  detectPendingBackgroundJob,
+  isSystemInjectedUserMessage,
+  traceHasCompatibleTools,
+} from '../src/session-store.js'
+
+test('C5 Regression Round-2 (R2-P1-1, R2-P1-2, R2-P1-3): DSH [status: state, detail], parens/truncated job notices, and O(toolNames) unmatched-toolset perf', () => {
+  // R2-P1-1: Real DSH `[status: running, user steered]`, `[status: completed, exit code: 0]`, `[status: killed, signal: SIGTERM]`
+  const steered = detectPendingBackgroundJob(
+    [{ role: 'tool', content: '(no new output)\n[status: running, user steered]' }],
+    'job_42',
+  )
+  assert.equal(steered.jobId, 'job_42', 'Must continue polling when status has `, detail` suffix')
+  assert.equal(steered.sawTerminalStatus, false)
+
+  const completedWithDetail = detectPendingBackgroundJob(
+    [
+      {
+        role: 'tool',
+        content: 'started background job bogus_echo\n[status: completed, exit code: 0]',
+      },
+    ],
+    'job_42',
+  )
+  assert.equal(completedWithDetail.jobId, null, 'Must recognize `[status: completed, exit code: 0]` as terminal')
+  assert.equal(completedWithDetail.sawTerminalStatus, true)
+
+  const killedWithSignal = detectPendingBackgroundJob(
+    [{ role: 'tool', content: 'terminated\n[status: killed, signal: SIGTERM]' }],
+    'job_42',
+  )
+  assert.equal(killedWithSignal.jobId, null, 'Must recognize `[status: killed, signal: SIGTERM]` as terminal')
+  assert.equal(killedWithSignal.sawTerminalStatus, true)
+
+  // R2-P1-2: Real DSH idle background-job settlement notices with parens in command or truncation
+  const realNotices = [
+    'background job job_1 (bash: python3 -c "print(1)") finished [status: completed, exit code: 0]\noutput',
+    'background job job_2 (bash: echo $(pwd)) finished [status: completed, exit code: 0]',
+    'background job job_3\n[notice truncated]\nDone; job_output.',
+    'background job job_4\nDone; job_output.',
+    'background job ended; use job_list for id.',
+  ]
+  for (const notice of realNotices) {
+    assert.equal(
+      isSystemInjectedUserMessage(notice),
+      true,
+      `R2-P1-2: Expected system-injected notice to be recognized: ${JSON.stringify(notice)}`,
+    )
+  }
+  assert.equal(
+    isSystemInjectedUserMessage('background job failed yesterday, please investigate.'),
+    false,
+    'Ordinary human message mentioning background job must NOT be treated as system-injected',
+  )
+
+  // R2-P1-3: traceHasCompatibleTools must NOT call JSON.parse when declaredTools cannot match trace.toolNames
+  const hugeMalformedArg = '{"data":"' + 'X'.repeat(50_000) + '"}'
+  const heavyTrace: NativeTrace = {
+    schemaVersion: 2,
+    id: 'test:perf:1',
+    taskId: 'perf:1',
+    datasetId: 'builtin-starter',
+    category: 'coding-terminal',
+    depthTier: 'long',
+    license: 'MIT',
+    title: 'Heavy trace',
+    sourceUrl: 'https://example.com',
+    initialPrompt: 'go',
+    toolNames: ['bash', 'read', 'write'],
+    steps: Array.from({ length: 60 }, () => ({
+      reasoning: '',
+      content: '',
+      finishReason: 'tool_calls' as const,
+      toolCalls: [{ name: 'bash', arguments: hugeMalformedArg }],
+    })),
+  }
+  const impossibleTools: CanonicalToolDefinition[] = [{ name: 'totally_unrelated_custom_tool' }]
+  const t0 = performance.now()
+  for (let i = 0; i < 1200; i++) {
+    assert.equal(traceHasCompatibleTools(heavyTrace, impossibleTools), false)
+  }
+  const elapsedMs = performance.now() - t0
+  assert.ok(
+    elapsedMs < 50,
+    `R2-P1-3: 1,200 unmatched-toolset trace checks took ${elapsedMs.toFixed(1)}ms (expected < 50ms without JSON.parse)`,
+  )
+
+  // Narrow str_replace_editor check still accurate when only `read` is declared
+  const strReplaceOnlyTrace: NativeTrace = {
+    ...heavyTrace,
+    id: 'test:sre:1',
+    toolNames: ['str_replace_editor'],
+    steps: [
+      {
+        reasoning: '',
+        content: '',
+        finishReason: 'tool_calls',
+        toolCalls: [
+          { name: 'str_replace_editor', arguments: JSON.stringify({ command: 'str_replace', path: 'a.py', old_str: 'a', new_str: 'b' }) },
+        ],
+      },
+    ],
+  }
+  assert.equal(traceHasCompatibleTools(strReplaceOnlyTrace, [{ name: 'read' }]), false)
+  assert.equal(traceHasCompatibleTools(strReplaceOnlyTrace, [{ name: 'edit' }]), true)
+})

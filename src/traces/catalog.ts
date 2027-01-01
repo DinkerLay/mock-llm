@@ -14,8 +14,10 @@ import {
   ALL_DEPTH_TIERS,
   ALL_SCENARIO_CATEGORIES,
   classifyDepthTier,
+  type CatalogDurationSummary,
   type DatasetRuntimeStatus,
   type DepthTier,
+  type DurationPercentiles,
   type NativeTrace,
   type ProfileId,
   type SampledTracePlan,
@@ -24,10 +26,13 @@ import {
   type TraceCatalogManifest,
   type TraceDatasetId,
   type TraceDescriptor,
+  type TraceDurationEstimate,
   type TraceSelectionOptions,
   type TraceStep,
+  type TraceTimingParams,
   type TraceToolCall,
 } from '../types.js'
+import { CHARS_PER_TOKEN } from '../protocols/pacer.js'
 import { buildBuiltinStarterTraces } from './builtin-starter.js'
 import {
   DEFAULT_CATEGORY_WEIGHTS,
@@ -277,6 +282,98 @@ function resolveEnabledCategories(
   }
   return dsCats
 }
+
+interface StaticTraceMetrics {
+  readonly stepCount: number
+  readonly toolCallCount: number
+  readonly totalChars: number
+  readonly estToolSec: number
+}
+
+const staticTraceMetricsCache = new WeakMap<NativeTrace, StaticTraceMetrics>()
+
+function getStaticTraceMetrics(tr: NativeTrace): StaticTraceMetrics {
+  const cached = staticTraceMetricsCache.get(tr)
+  if (cached) return cached
+  let toolCallCount = 0
+  let totalChars = 0
+  let estToolSec = 0
+  for (const st of tr.steps) {
+    totalChars += st.reasoning.length + st.content.length
+    for (const tc of st.toolCalls) {
+      toolCallCount += 1
+      totalChars += tc.name.length + tc.arguments.length
+      if (tc.name === 'bash') estToolSec += 0.5
+      else if (tc.name === 'job_output') estToolSec += 1.0
+      else estToolSec += 0.08
+    }
+  }
+  const metrics: StaticTraceMetrics = {
+    stepCount: tr.steps.length,
+    toolCallCount,
+    totalChars,
+    estToolSec,
+  }
+  staticTraceMetricsCache.set(tr, metrics)
+  return metrics
+}
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10
+}
+
+function resolveTimingParams(timing?: TraceTimingParams): { tokPerSec: number; ttftMs: number } {
+  const tokPerSec =
+    timing?.tokPerSec !== undefined && Number.isFinite(timing.tokPerSec) && timing.tokPerSec >= 0
+      ? timing.tokPerSec
+      : 200
+  const ttftMs =
+    timing?.ttftMs !== undefined && Number.isFinite(timing.ttftMs) && timing.ttftMs >= 0 ? timing.ttftMs : 320
+  return { tokPerSec, ttftMs }
+}
+
+/**
+ * Estimates single-session baseline duration for a native DSH trace at the given
+ * `(tokPerSec, ttftMs)` pacing parameters using the exact `MonotonicTokenPacer` math:
+ *  - `estimatedPureLlmSec`: absolute physical floor assuming 0s tool execution overhead
+ *  - `estimatedIdleSec`: realistic idle E2E baseline (+0.15s/step framework round-trip + per-tool idle execution)
+ */
+export function estimateTraceDuration(tr: NativeTrace, timing?: TraceTimingParams): TraceDurationEstimate {
+  const { tokPerSec, ttftMs } = resolveTimingParams(timing)
+  const m = getStaticTraceMetrics(tr)
+  const estimatedOutputTokens = Math.max(1, Math.round(m.totalChars / CHARS_PER_TOKEN))
+  const pureLlmSec = m.stepCount * (ttftMs / 1000) + (tokPerSec > 0 ? m.totalChars / CHARS_PER_TOKEN / tokPerSec : 0)
+  const idleSec = pureLlmSec + m.stepCount * 0.15 + m.estToolSec
+  return {
+    stepCount: m.stepCount,
+    toolCallCount: m.toolCallCount,
+    estimatedOutputTokens,
+    estimatedPureLlmSec: round1(pureLlmSec),
+    estimatedIdleSec: round1(idleSec),
+  }
+}
+
+function computePercentiles(values: readonly number[]): DurationPercentiles {
+  if (values.length === 0) {
+    return { min: 0, p25: 0, p50: 0, p75: 0, p90: 0, p95: 0, p99: 0, max: 0, avg: 0 }
+  }
+  const s = [...values].sort((a, b) => a - b)
+  const at = (p: number) => round1(s[Math.min(s.length - 1, Math.floor(s.length * p))]!)
+  const avg = round1(s.reduce((a, b) => a + b, 0) / s.length)
+  return {
+    min: round1(s[0]!),
+    p25: at(0.25),
+    p50: at(0.5),
+    p75: at(0.75),
+    p90: at(0.9),
+    p95: at(0.95),
+    p99: at(0.99),
+    max: round1(s[s.length - 1]!),
+    avg,
+  }
+}
+
+const DURATION_THRESHOLDS_SEC = [60, 180, 300, 480, 660, 900, 1200, 1800, 2400] as const
 
 export class TraceCatalog {
   readonly profile: ProfileId
@@ -538,9 +635,8 @@ export class TraceCatalog {
     return this.traces[Math.floor(rng() * this.traces.length)]!
   }
 
-  toDescriptor(tr: NativeTrace): TraceDescriptor {
-    let toolCallCount = 0
-    for (const s of tr.steps) toolCallCount += s.toolCalls.length
+  toDescriptor(tr: NativeTrace, timing?: TraceTimingParams): TraceDescriptor {
+    const est = estimateTraceDuration(tr, timing)
     return {
       id: tr.id,
       taskId: tr.taskId,
@@ -551,10 +647,87 @@ export class TraceCatalog {
       title: tr.title,
       sourceUrl: tr.sourceUrl,
       ...(tr.sourceModel ? { sourceModel: tr.sourceModel } : {}),
-      stepCount: tr.steps.length,
-      toolCallCount,
+      stepCount: est.stepCount,
+      toolCallCount: est.toolCallCount,
       toolNames: tr.toolNames,
       ...(tr.totalTokens !== undefined ? { totalTokens: tr.totalTokens } : {}),
+      estimatedOutputTokens: est.estimatedOutputTokens,
+      estimatedPureLlmSec: est.estimatedPureLlmSec,
+      estimatedIdleSec: est.estimatedIdleSec,
+    }
+  }
+
+  getDurationSummary(timing?: TraceTimingParams): CatalogDurationSummary {
+    const { tokPerSec, ttftMs } = resolveTimingParams(timing)
+    const estimates = this.traces.map((tr) => ({ tr, est: estimateTraceDuration(tr, { tokPerSec, ttftMs }) }))
+
+    const stepsArr = estimates.map((e) => e.est.stepCount)
+    const toolsArr = estimates.map((e) => e.est.toolCallCount)
+    const tokArr = estimates.map((e) => e.est.estimatedOutputTokens)
+    const llmArr = estimates.map((e) => e.est.estimatedPureLlmSec)
+    const idleArr = estimates.map((e) => e.est.estimatedIdleSec)
+
+    const withinThresholds = DURATION_THRESHOLDS_SEC.map((maxSec) => ({
+      maxSec,
+      pureLlmCount: estimates.filter((e) => e.est.estimatedPureLlmSec <= maxSec).length,
+      idealIdleCount: estimates.filter((e) => e.est.estimatedIdleSec <= maxSec).length,
+    }))
+
+    const byDepthTier = {} as Record<
+      DepthTier,
+      { readonly count: number; readonly p50IdleSec: number; readonly p95IdleSec: number; readonly maxIdleSec: number }
+    >
+    for (const tier of ALL_DEPTH_TIERS) {
+      const sub = estimates.filter((e) => e.tr.depthTier === tier).map((e) => e.est.estimatedIdleSec)
+      const p = computePercentiles(sub)
+      byDepthTier[tier] = { count: sub.length, p50IdleSec: p.p50, p95IdleSec: p.p95, maxIdleSec: p.max }
+    }
+
+    const byDataset: Record<
+      string,
+      {
+        readonly count: number
+        readonly p50Steps: number
+        readonly maxSteps: number
+        readonly p50IdleSec: number
+        readonly p95IdleSec: number
+        readonly maxIdleSec: number
+      }
+    > = {}
+    const dsGroups = new Map<string, Array<{ steps: number; idle: number }>>()
+    for (const e of estimates) {
+      let arr = dsGroups.get(e.tr.datasetId)
+      if (!arr) {
+        arr = []
+        dsGroups.set(e.tr.datasetId, arr)
+      }
+      arr.push({ steps: e.est.stepCount, idle: e.est.estimatedIdleSec })
+    }
+    for (const [ds, arr] of [...dsGroups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const sp = computePercentiles(arr.map((x) => x.steps))
+      const ip = computePercentiles(arr.map((x) => x.idle))
+      byDataset[ds] = {
+        count: arr.length,
+        p50Steps: sp.p50,
+        maxSteps: sp.max,
+        p50IdleSec: ip.p50,
+        p95IdleSec: ip.p95,
+        maxIdleSec: ip.max,
+      }
+    }
+
+    return {
+      totalTraces: this.traces.length,
+      tokPerSec,
+      ttftMs,
+      steps: computePercentiles(stepsArr),
+      toolCalls: computePercentiles(toolsArr),
+      outputTokens: computePercentiles(tokArr),
+      pureLlmSec: computePercentiles(llmArr),
+      idealIdleSec: computePercentiles(idleArr),
+      withinThresholds,
+      byDepthTier,
+      byDataset,
     }
   }
 
@@ -564,6 +737,9 @@ export class TraceCatalog {
     category?: ScenarioCategoryId
     categories?: readonly ScenarioCategoryId[]
     depthTier?: DepthTier
+    minEstimatedIdleSec?: number
+    maxEstimatedIdleSec?: number
+    timing?: TraceTimingParams
     offset?: number
     limit?: number
   }): { total: number; items: TraceDescriptor[] } {
@@ -583,17 +759,27 @@ export class TraceCatalog {
     if (filter?.depthTier) {
       list = list.filter((t) => t.depthTier === filter.depthTier)
     }
+    if (filter?.minEstimatedIdleSec !== undefined || filter?.maxEstimatedIdleSec !== undefined) {
+      const minIdle = filter.minEstimatedIdleSec ?? 0
+      const maxIdle = filter.maxEstimatedIdleSec ?? Number.POSITIVE_INFINITY
+      list = list.filter((t) => {
+        const est = estimateTraceDuration(t, filter.timing)
+        return est.estimatedIdleSec >= minIdle && est.estimatedIdleSec <= maxIdle
+      })
+    }
     const offset = Math.max(0, Number.isFinite(filter?.offset) ? Math.floor(filter!.offset!) : 0)
     const limit = Math.max(1, Math.min(2000, Number.isFinite(filter?.limit) ? Math.floor(filter!.limit!) : 200))
     return {
       total: list.length,
-      items: list.slice(offset, offset + limit).map((t) => this.toDescriptor(t)),
+      items: list.slice(offset, offset + limit).map((t) => this.toDescriptor(t, filter?.timing)),
     }
   }
 
   /**
    * Deterministic traffic-mix sampler for external load drivers.
-   * Supports `chainTurns` (1..10) to compose realistic multi-turn user sessions from real DSH traces.
+   * Supports `chainTurns` (1..10) to compose realistic multi-turn user sessions from real DSH traces,
+   * optional `minEstimatedIdleSec` / `maxEstimatedIdleSec` duration pool filters, and returns exact
+   * per-turn / per-plan baseline duration estimates for adaptive timeout scheduling.
    */
   samplePlans(params: {
     count: number
@@ -602,6 +788,9 @@ export class TraceCatalog {
     categories?: readonly ScenarioCategoryId[]
     datasets?: readonly TraceDatasetId[]
     depthTier?: DepthTier
+    minEstimatedIdleSec?: number
+    maxEstimatedIdleSec?: number
+    timing?: TraceTimingParams
     chainTurns?: number
     multiTurnRatio?: number
     userTag?: string
@@ -616,13 +805,23 @@ export class TraceCatalog {
 
     const catFilter = params.categories && params.categories.length > 0 ? new Set(params.categories) : null
     const dsFilter = params.datasets && params.datasets.length > 0 ? new Set(params.datasets) : null
+    const minIdle = params.minEstimatedIdleSec
+    const maxIdle = params.maxEstimatedIdleSec
+    if (minIdle !== undefined && maxIdle !== undefined && minIdle > maxIdle) {
+      throw new Error(`Invalid duration range: minEstimatedIdleSec (${minIdle}) > maxEstimatedIdleSec (${maxIdle})`)
+    }
 
-    const pool = this.traces.filter(
-      (t) =>
-        (!catFilter || catFilter.has(t.category)) &&
-        (!dsFilter || dsFilter.has(t.datasetId)) &&
-        (!params.depthTier || t.depthTier === params.depthTier),
-    )
+    const pool = this.traces.filter((t) => {
+      if (catFilter && !catFilter.has(t.category)) return false
+      if (dsFilter && !dsFilter.has(t.datasetId)) return false
+      if (params.depthTier && t.depthTier !== params.depthTier) return false
+      if (minIdle !== undefined || maxIdle !== undefined) {
+        const est = estimateTraceDuration(t, params.timing)
+        if (minIdle !== undefined && est.estimatedIdleSec < minIdle) return false
+        if (maxIdle !== undefined && est.estimatedIdleSec > maxIdle) return false
+      }
+      return true
+    })
     if (pool.length === 0) {
       throw new Error('No enabled native DSH traces match the requested sample filter')
     }
@@ -698,18 +897,38 @@ export class TraceCatalog {
 
       const turns: SampledTraceTurn[] = []
       let primary!: NativeTrace
+      let totalStepCount = 0
+      let totalToolCallCount = 0
+      let estimatedOutputTokens = 0
+      let estimatedPureLlmSec = 0
+      let estimatedIdleSec = 0
+      let maxTurnEstimatedIdleSec = 0
+
       for (let tIdx = 0; tIdx < desiredTurns; tIdx++) {
         const tr = drawNext()
         if (tIdx === 0) primary = tr
+        const est = estimateTraceDuration(tr, params.timing)
         const basePrompt = tr.initialPrompt.trim() || `Execute task "${tr.title}" in the workspace.`
         const tag = `[TRACE|${tr.id}|${runId}_t${tIdx}]`
+        totalStepCount += est.stepCount
+        totalToolCallCount += est.toolCallCount
+        estimatedOutputTokens += est.estimatedOutputTokens
+        estimatedPureLlmSec += est.estimatedPureLlmSec
+        estimatedIdleSec += est.estimatedIdleSec
+        if (est.estimatedIdleSec > maxTurnEstimatedIdleSec) {
+          maxTurnEstimatedIdleSec = est.estimatedIdleSec
+        }
         turns.push({
           turnIndex: tIdx,
           traceId: tr.id,
           category: tr.category,
           depthTier: tr.depthTier,
           title: tr.title,
-          stepCount: tr.steps.length,
+          stepCount: est.stepCount,
+          toolCallCount: est.toolCallCount,
+          estimatedOutputTokens: est.estimatedOutputTokens,
+          estimatedPureLlmSec: est.estimatedPureLlmSec,
+          estimatedIdleSec: est.estimatedIdleSec,
           prompt: `${tag}\n${basePrompt}`,
         })
       }
@@ -723,6 +942,12 @@ export class TraceCatalog {
         depthTier: primary.depthTier,
         title: primary.title,
         turnCount: turns.length,
+        totalStepCount,
+        totalToolCallCount,
+        estimatedOutputTokens,
+        estimatedPureLlmSec: round1(estimatedPureLlmSec),
+        estimatedIdleSec: round1(estimatedIdleSec),
+        maxTurnEstimatedIdleSec: round1(maxTurnEstimatedIdleSec),
         turns,
       })
     }

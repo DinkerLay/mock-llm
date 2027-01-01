@@ -1039,3 +1039,114 @@ test('splitIntoChunks preserves 4-byte emoji surrogate pairs and sanitizes lone 
   assert.equal(splitIntoChunks('abc😀def', 0).join(''), 'abc😀def')
 })
 
+test('estimateTraceDuration, /v1/traces/stats, and duration-filtered /v1/traces/sample compute exact baseline timings', async () => {
+  const { estimateTraceDuration, TraceCatalog } = await import('../src/traces/catalog.js')
+  const { startMockLlmServer } = await import('../src/server.js')
+
+  const syntheticTrace: NativeTrace = {
+    schemaVersion: 2,
+    id: 'test:dur:1',
+    taskId: 'dur-1',
+    datasetId: 'builtin-starter',
+    category: 'coding-terminal',
+    depthTier: 'short',
+    license: 'MIT',
+    title: 'Duration test',
+    sourceUrl: 'https://example.test',
+    initialPrompt: 'run bash',
+    toolNames: ['bash', 'read'],
+    steps: [
+      {
+        reasoning: 'a'.repeat(400), // 100 tok
+        content: 'b'.repeat(400), // 100 tok
+        toolCalls: [
+          { name: 'bash', arguments: 'c'.repeat(396) }, // 400 chars -> 100 tok (+0.5s tool)
+        ],
+        finishReason: 'tool_calls',
+      },
+      {
+        reasoning: '',
+        content: 'd'.repeat(800), // 200 tok
+        toolCalls: [],
+        finishReason: 'stop',
+      },
+    ],
+  }
+  // Total chars = 2000 -> 500 tokens. At 200 tok/s + 320ms TTFT × 2 steps:
+  // pureLlmSec = 0.64 + 500/200 = 3.14 -> 3.1s
+  // idealIdleSec = 3.14 + 2*0.15 + 0.5 = 3.94 -> 3.9s
+  const est200 = estimateTraceDuration(syntheticTrace, { tokPerSec: 200, ttftMs: 320 })
+  assert.equal(est200.stepCount, 2)
+  assert.equal(est200.toolCallCount, 1)
+  assert.equal(est200.estimatedOutputTokens, 500)
+  assert.equal(est200.estimatedPureLlmSec, 3.1)
+  assert.equal(est200.estimatedIdleSec, 3.9)
+
+  // Unpaced mode (tokPerSec=0) must not divide by zero
+  const estUnpaced = estimateTraceDuration(syntheticTrace, { tokPerSec: 0, ttftMs: 500 })
+  assert.equal(estUnpaced.estimatedPureLlmSec, 1.0)
+  assert.equal(estUnpaced.estimatedIdleSec, 1.8)
+
+  // Catalog summary + live HTTP server endpoints
+  const catalog = new TraceCatalog({ profile: 'starter' })
+  const summary = catalog.getDurationSummary({ tokPerSec: 200, ttftMs: 320 })
+  assert.equal(summary.totalTraces, catalog.traces.length)
+  assert.ok(summary.idealIdleSec.max >= summary.idealIdleSec.p50)
+  assert.ok(summary.withinThresholds.length >= 5)
+
+  const srv = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v1',
+    ttftMs: 320,
+    tokPerSec: 200,
+    selection: { profile: 'starter' },
+  })
+  try {
+    const statsRes = await fetch(`http://${srv.host}:${srv.port}/v1/traces/stats`)
+    assert.equal(statsRes.status, 200)
+    const statsJson = (await statsRes.json()) as { totalTraces: number; idealIdleSec: { p50: number; max: number } }
+    assert.equal(statsJson.totalTraces, catalog.traces.length)
+    assert.ok(statsJson.idealIdleSec.p50 > 0)
+
+    // Sample with per-turn & aggregate timing fields + maxEstimatedIdleSec filter
+    const sampleRes = await fetch(`http://${srv.host}:${srv.port}/v1/traces/sample`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ count: 5, seed: 42, multiTurnRatio: 0.5, maxEstimatedIdleSec: 300 }),
+    })
+    assert.equal(sampleRes.status, 200)
+    const sampleJson = (await sampleRes.json()) as {
+      timing: { tokPerSec: number; ttftMs: number }
+      items: Array<{
+        estimatedPureLlmSec: number
+        estimatedIdleSec: number
+        maxTurnEstimatedIdleSec: number
+        totalStepCount: number
+        turns: Array<{ estimatedPureLlmSec: number; estimatedIdleSec: number; toolCallCount: number }>
+      }>
+    }
+    assert.equal(sampleJson.timing.tokPerSec, 200)
+    assert.equal(sampleJson.items.length, 5)
+    for (const plan of sampleJson.items) {
+      assert.ok(plan.estimatedIdleSec >= plan.estimatedPureLlmSec)
+      assert.ok(plan.maxTurnEstimatedIdleSec <= 300)
+      for (const turn of plan.turns) {
+        assert.ok(turn.estimatedIdleSec > 0 && turn.estimatedIdleSec <= 300)
+        assert.ok(turn.estimatedIdleSec >= turn.estimatedPureLlmSec)
+      }
+    }
+
+    // Invalid range (min > max) returns 400
+    const badRes = await fetch(`http://${srv.host}:${srv.port}/v1/traces/sample`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ count: 1, minEstimatedIdleSec: 500, maxEstimatedIdleSec: 100 }),
+    })
+    assert.equal(badRes.status, 400)
+  } finally {
+    await srv.close()
+  }
+})
+
+

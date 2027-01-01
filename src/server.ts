@@ -608,10 +608,14 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     }
   }
 
+  const serverTiming = { tokPerSec: config.tokPerSec, ttftMs: config.ttftMs }
+
   const handleTracesList = (url: URL, res: ServerResponse) => {
     const dsParam = url.searchParams.get('dataset')
     const catParam = url.searchParams.get('category')
     const depthParam = url.searchParams.get('depth')
+    const minIdleRaw = url.searchParams.get('minIdleSec')
+    const maxIdleRaw = url.searchParams.get('maxIdleSec')
     const offsetRaw = url.searchParams.get('offset')
     const limitRaw = url.searchParams.get('limit')
 
@@ -638,11 +642,39 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       }
       depthTier = depthParam as DepthTier
     }
+    let minEstimatedIdleSec: number | undefined
+    if (minIdleRaw !== null && minIdleRaw.trim().length > 0) {
+      const parsed = Number(minIdleRaw)
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid query parameter "minIdleSec": "${minIdleRaw}" (expected non-negative finite number)`)
+      }
+      minEstimatedIdleSec = parsed
+    }
+    let maxEstimatedIdleSec: number | undefined
+    if (maxIdleRaw !== null && maxIdleRaw.trim().length > 0) {
+      const parsed = Number(maxIdleRaw)
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid query parameter "maxIdleSec": "${maxIdleRaw}" (expected non-negative finite number)`)
+      }
+      maxEstimatedIdleSec = parsed
+    }
+    if (minEstimatedIdleSec !== undefined && maxEstimatedIdleSec !== undefined && minEstimatedIdleSec > maxEstimatedIdleSec) {
+      throw new Error(`Invalid duration range: minIdleSec (${minEstimatedIdleSec}) > maxIdleSec (${maxEstimatedIdleSec})`)
+    }
 
     const datasetIds = dsParam ? parseDatasetList(dsParam) : undefined
     const categories = catParam ? parseCategoryList(catParam) : undefined
 
-    const result = catalog.listDescriptors({ datasetIds, categories, depthTier, offset, limit })
+    const result = catalog.listDescriptors({
+      datasetIds,
+      categories,
+      depthTier,
+      minEstimatedIdleSec,
+      maxEstimatedIdleSec,
+      timing: serverTiming,
+      offset,
+      limit,
+    })
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify(result))
   }
@@ -655,6 +687,8 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       categories?: string[] | string
       datasets?: string[] | string
       depthTier?: unknown
+      minEstimatedIdleSec?: unknown
+      maxEstimatedIdleSec?: unknown
       chainTurns?: unknown
       multiTurnRatio?: unknown
       userTag?: string
@@ -707,6 +741,23 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       }
       depthTier = body.depthTier as DepthTier
     }
+    let minEstimatedIdleSec: number | undefined
+    if (body.minEstimatedIdleSec !== undefined) {
+      if (typeof body.minEstimatedIdleSec !== 'number' || !Number.isFinite(body.minEstimatedIdleSec) || body.minEstimatedIdleSec < 0) {
+        throw new Error(`Invalid "minEstimatedIdleSec": ${JSON.stringify(body.minEstimatedIdleSec)} (expected non-negative finite number)`)
+      }
+      minEstimatedIdleSec = body.minEstimatedIdleSec
+    }
+    let maxEstimatedIdleSec: number | undefined
+    if (body.maxEstimatedIdleSec !== undefined) {
+      if (typeof body.maxEstimatedIdleSec !== 'number' || !Number.isFinite(body.maxEstimatedIdleSec) || body.maxEstimatedIdleSec < 0) {
+        throw new Error(`Invalid "maxEstimatedIdleSec": ${JSON.stringify(body.maxEstimatedIdleSec)} (expected non-negative finite number)`)
+      }
+      maxEstimatedIdleSec = body.maxEstimatedIdleSec
+    }
+    if (minEstimatedIdleSec !== undefined && maxEstimatedIdleSec !== undefined && minEstimatedIdleSec > maxEstimatedIdleSec) {
+      throw new Error(`Invalid duration range: minEstimatedIdleSec (${minEstimatedIdleSec}) > maxEstimatedIdleSec (${maxEstimatedIdleSec})`)
+    }
 
     const categories = Array.isArray(body.categories)
       ? parseCategoryList(body.categories.join(','))
@@ -726,12 +777,21 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       categories,
       datasets,
       depthTier,
+      minEstimatedIdleSec,
+      maxEstimatedIdleSec,
+      timing: serverTiming,
       chainTurns,
       multiTurnRatio,
       userTag: typeof body.userTag === 'string' && body.userTag.length > 0 ? body.userTag : 'bench',
     })
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-    res.end(JSON.stringify({ count: plans.length, items: plans }))
+    res.end(
+      JSON.stringify({
+        count: plans.length,
+        timing: serverTiming,
+        items: plans,
+      }),
+    )
   }
 
   const server = http.createServer((req, res) => {
@@ -851,6 +911,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
               supportedProtocols: [...ALL_PROTOCOLS],
               effectiveCategoryWeights: catalog.effectiveWeights,
               totalLoadedTraces: catalog.traces.length,
+              durationSummary: catalog.getDurationSummary(serverTiming),
               datasets: catalog.datasetStatuses.map((s) => ({
                 ...s.metadata,
                 available: s.available,
@@ -867,7 +928,12 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           return
         }
 
-        // 5. Traces Listing (`/v1/traces` + compatible alias `/v1/scenarios`)
+        // 5. Traces Listing (`/v1/traces` + compatible alias `/v1/scenarios`) & Baseline Duration Stats
+        if ((pathname === '/v1/traces/stats' || pathname === '/v1/scenarios/stats') && method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify(catalog.getDurationSummary(serverTiming)))
+          return
+        }
         if ((pathname === '/v1/traces' || pathname === '/v1/scenarios') && method === 'GET') {
           handleTracesList(url, res)
           return

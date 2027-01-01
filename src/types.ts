@@ -153,6 +153,66 @@ export interface DatasetRuntimeStatus {
   readonly syncError?: string
 }
 
+export interface TraceTimingParams {
+  /** Target SSE token pacing speed (tokens/sec). `0` means unpaced streaming. Default: `200`. */
+  readonly tokPerSec?: number
+  /** Mean simulated time-to-first-token per LLM step in milliseconds. Default: `320`. */
+  readonly ttftMs?: number
+}
+
+export interface TraceDurationEstimate {
+  readonly stepCount: number
+  readonly toolCallCount: number
+  readonly estimatedOutputTokens: number
+  /** Absolute physical floor at configured tokPerSec + ttftMs assuming 0s tool execution overhead. */
+  readonly estimatedPureLlmSec: number
+  /** Realistic idle single-session E2E baseline (pure LLM + step round-trip + per-tool idle execution). */
+  readonly estimatedIdleSec: number
+}
+
+export interface DurationPercentiles {
+  readonly min: number
+  readonly p25: number
+  readonly p50: number
+  readonly p75: number
+  readonly p90: number
+  readonly p95: number
+  readonly p99: number
+  readonly max: number
+  readonly avg: number
+}
+
+export interface CatalogDurationSummary {
+  readonly totalTraces: number
+  readonly tokPerSec: number
+  readonly ttftMs: number
+  readonly steps: DurationPercentiles
+  readonly toolCalls: DurationPercentiles
+  readonly outputTokens: DurationPercentiles
+  readonly pureLlmSec: DurationPercentiles
+  readonly idealIdleSec: DurationPercentiles
+  readonly withinThresholds: ReadonlyArray<{
+    readonly maxSec: number
+    readonly pureLlmCount: number
+    readonly idealIdleCount: number
+  }>
+  readonly byDepthTier: Record<
+    DepthTier,
+    { readonly count: number; readonly p50IdleSec: number; readonly p95IdleSec: number; readonly maxIdleSec: number }
+  >
+  readonly byDataset: Record<
+    string,
+    {
+      readonly count: number
+      readonly p50Steps: number
+      readonly maxSteps: number
+      readonly p50IdleSec: number
+      readonly p95IdleSec: number
+      readonly maxIdleSec: number
+    }
+  >
+}
+
 export interface TraceDescriptor {
   readonly id: string
   readonly taskId: string
@@ -167,6 +227,9 @@ export interface TraceDescriptor {
   readonly toolCallCount: number
   readonly toolNames: readonly string[]
   readonly totalTokens?: number
+  readonly estimatedOutputTokens: number
+  readonly estimatedPureLlmSec: number
+  readonly estimatedIdleSec: number
 }
 
 export interface SampledTraceTurn {
@@ -176,6 +239,10 @@ export interface SampledTraceTurn {
   readonly depthTier: DepthTier
   readonly title: string
   readonly stepCount: number
+  readonly toolCallCount: number
+  readonly estimatedOutputTokens: number
+  readonly estimatedPureLlmSec: number
+  readonly estimatedIdleSec: number
   readonly prompt: string
 }
 
@@ -188,6 +255,12 @@ export interface SampledTracePlan {
   readonly depthTier: DepthTier
   readonly title: string
   readonly turnCount: number
+  readonly totalStepCount: number
+  readonly totalToolCallCount: number
+  readonly estimatedOutputTokens: number
+  readonly estimatedPureLlmSec: number
+  readonly estimatedIdleSec: number
+  readonly maxTurnEstimatedIdleSec: number
   readonly turns: readonly SampledTraceTurn[]
 }
 

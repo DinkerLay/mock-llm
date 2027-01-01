@@ -1012,3 +1012,30 @@ test('C5 Regression Round-2 (R2-P1-1, R2-P1-2, R2-P1-3): DSH [status: state, det
   assert.equal(traceHasCompatibleTools(strReplaceOnlyTrace, [{ name: 'read' }]), false)
   assert.equal(traceHasCompatibleTools(strReplaceOnlyTrace, [{ name: 'edit' }]), true)
 })
+
+test('splitIntoChunks preserves 4-byte emoji surrogate pairs and sanitizes lone surrogates', async () => {
+  const { splitIntoChunks } = await import('../src/protocols/pacer.js')
+  const isWellFormed = (s: string): boolean =>
+    (s as unknown as { isWellFormed: () => boolean }).isWellFormed()
+  // Place a 4-byte emoji (UTF-16 surrogate pair) directly across a 16-code-unit boundary (index 15 & 16)
+  const text = '0123456789abcde🚀trailing😀end'
+  const chunks = splitIntoChunks(text, 16)
+  assert.equal(chunks.join(''), text, 'Joined chunks must equal original valid UTF-16 string')
+  for (const ch of chunks) {
+    assert.equal(isWellFormed(ch), true, `Chunk must be well-formed UTF-16 (no split surrogate): ${JSON.stringify(ch)}`)
+  }
+  // Edge case: chunkChars=1 with consecutive emojis must not split or infinite-loop
+  const tiny = splitIntoChunks('🚀😀🔥', 1)
+  assert.deepEqual(tiny, ['🚀', '😀', '🔥'])
+  // Pre-existing lone surrogates in dirty datasets must be normalized to U+FFFD
+  const dirty = 'ok\uD83Dbad\uDE00end'
+  const cleanChunks = splitIntoChunks(dirty, 4)
+  for (const ch of cleanChunks) {
+    assert.equal(isWellFormed(ch), true)
+  }
+  assert.equal(cleanChunks.join(''), 'ok\uFFFDbad\uFFFDend')
+  // Non-finite / non-positive chunkChars fallback safely without empty output or infinite loop
+  assert.equal(splitIntoChunks('abc😀def', Number.NaN).join(''), 'abc😀def')
+  assert.equal(splitIntoChunks('abc😀def', 0).join(''), 'abc😀def')
+})
+

@@ -41,14 +41,33 @@ export function sleep(ms: number): Promise<void> {
   return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve()
 }
 
+function toWellFormedString(text: string): string {
+  const fn = (text as unknown as { toWellFormed?: () => string }).toWellFormed
+  return typeof fn === 'function' ? fn.call(text) : text
+}
+
 export function splitIntoChunks(
   text: string,
   chunkChars = CHARS_PER_TOKEN * TOKENS_PER_CHUNK,
 ): string[] {
   if (!text) return []
+  const safeText = toWellFormedString(text)
+  const step = Number.isFinite(chunkChars)
+    ? Math.max(1, Math.floor(chunkChars))
+    : CHARS_PER_TOKEN * TOKENS_PER_CHUNK
   const out: string[] = []
-  for (let i = 0; i < text.length; i += chunkChars) {
-    out.push(text.slice(i, i + chunkChars))
+  let i = 0
+  while (i < safeText.length) {
+    let end = Math.min(safeText.length, i + step)
+    if (end < safeText.length) {
+      const lastCode = safeText.charCodeAt(end - 1)
+      const nextCode = safeText.charCodeAt(end)
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end += 1
+      }
+    }
+    out.push(safeText.slice(i, end))
+    i = end
   }
   return out
 }

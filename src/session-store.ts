@@ -26,7 +26,7 @@ import {
   type CanonicalToolCall,
   type CanonicalToolDefinition,
 } from './protocols/index.js'
-import type { NativeTrace, SessionStoreConfig, TraceStep, TraceToolCall } from './types.js'
+import type { NativeTrace, SessionStoreConfig, ToolErrorPolicy, TraceStep, TraceToolCall } from './types.js'
 import { createMulberry32, type TraceCatalog } from './traces/catalog.js'
 import {
   appendSseIntegrityAnchor,
@@ -40,7 +40,11 @@ import {
 const DEFAULT_MAX_SESSIONS = 10_000
 const DEFAULT_TTL_MS = 30 * 60_000
 const DEFAULT_MAX_JOB_WAIT_POLLS = 8
+const DEFAULT_TOOL_ERROR_POLICY: ToolErrorPolicy = 'aware'
+const DEFAULT_MAX_TOOL_INFRA_RETRIES = 1
 export const MAX_TOOL_ARGS_BYTES = 256 * 1024
+export const MOCK_LLM_TOOL_INFRA_FAILURE_MARKER = '[MOCK_LLM_TOOL_INFRA_FAILURE]'
+export const ALL_TOOL_ERROR_POLICIES: readonly ToolErrorPolicy[] = ['aware', 'blind'] as const
 
 const TRACE_TAG_RE = /\[TRACE\|([^|\]]+)\|([a-zA-Z0-9._-]+)\]/
 const LEGACY_TAG_RE = /\[(?:MOCK|WORK|BENCH)\|([^|\]]+)\|([a-zA-Z0-9._-]+)(?:\|[^|\]]+)?(?:\|(\d+))?\]/
@@ -51,6 +55,12 @@ const BG_JOB_START_RE =
   /\[still running after [^\]]*?;\s*moved to background job\s+([a-zA-Z0-9._:-]+)\]|^started background job\s+([a-zA-Z0-9._:-]+)(?:\s|$)/im
 const JOB_RUNNING_STATUS_RE = /\[status:\s*(?:running|stopping)(?:\s*,[^\]]*)?\]/i
 const JOB_TERMINAL_STATUS_RE = /\[status:\s*(?:completed|failed|killed|exited|cancelled|error)(?:\s*,[^\]]*)?\]/i
+
+// INV-S6: Unambiguous sandbox infrastructure failure signatures emitted by `dsh-sandbox-proxy`,
+// `@deepseek-ai/dsh-sandbox`, `remote-sandbox-plugin`, `sandbox-runner`, or `bwrap` — intentionally
+// excludes normal user command non-zero exits (e.g. pytest/gcc/grep exit 1/2) so TDD traces never false-positive.
+const SANDBOX_INFRA_ERROR_RE =
+  /(?:dsh-sandbox-proxy:(?!\s*refusing execution outside user workspace)\s*[^\r\n]+|no sandbox backend is usable on this host[^\r\n]*|No online(?: heavy)? sandbox nodes available[^\r\n]*|dsh-remote-sandbox:\s*no sandbox endpoints[^\r\n]*|Sandbox execution queue(?:d timeout| full)[^\r\n]*|Sandbox runner queue full[^\r\n]*|(?:^|\n|Runner failure:\s*)bwrap:[^\r\n]+|(?:dsh-sandbox:\s*)?sandbox killed(?::\s*exceeded per-command memory limit|\s*\(exit 137)[^\r\n]*|(?:dsh-sandbox:\s*)?sandbox terminated by (?:SIGKILL|SIGXCPU)[^\r\n]*|bwrap sandbox setup failure\s*\(exit 126\)|dsh-sandbox:\s*Terminated by cluster administrator)/i
 
 // INV-2: Purposes that represent main agent turns (any OTHER non-empty `x-dsh-purpose` is auxiliary!)
 const MAIN_CONVERSATION_PURPOSES = new Set([
@@ -291,6 +301,40 @@ export function detectPendingBackgroundJobId(
   activePendingJobId: string | null = null,
 ): string | null {
   return detectPendingBackgroundJob(messages, activePendingJobId).jobId
+}
+
+export function validateToolErrorPolicy(raw: string): ToolErrorPolicy {
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'aware' || normalized === 'blind') return normalized
+  throw new Error(
+    `Invalid toolErrorPolicy "${raw}": expected one of ${ALL_TOOL_ERROR_POLICIES.join(', ')}`,
+  )
+}
+
+/**
+ * INV-S6: Inspects trailing contiguous `tool` messages (skipping trailing DSH `<system-reminder>` /
+ * time-context injected `user` messages) for unambiguous sandbox infrastructure failures
+ * (429 queue full, queue timeout, proxy unavailable, bwrap setup error, cgroup OOM kill).
+ *
+ * Intentionally ignores normal non-zero command exits (e.g. pytest/gcc/grep exit 1) so authentic
+ * multi-step TDD / edit-and-retry traces continue normally.
+ */
+export function detectToolInfraError(messages: readonly CanonicalMessage[]): string | null {
+  let sawAnyTool = false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m) continue
+    if (!sawAnyTool && m.role === 'user' && isSystemInjectedUserMessage(m.content)) {
+      continue
+    }
+    if (m.role !== 'tool') break
+    sawAnyTool = true
+    const match = SANDBOX_INFRA_ERROR_RE.exec(m.content)
+    if (match) {
+      return match[0].replace(/[\r\n]+/g, ' ').trim().slice(0, 180)
+    }
+  }
+  return null
 }
 
 function findDeclaredToolByExactOrCi(
@@ -772,6 +816,8 @@ function extractSseIntegrityHeader(headers: IncomingHttpHeaders): boolean | null
 
 interface SessionStepSnapshot {
   readonly stepCursor: number
+  readonly lastDispatchedStepIdx: number | null
+  readonly toolInfraRetriesForStep: number
   readonly completed: boolean
   readonly awaitingUserTurn: boolean
   readonly turnNumber: number
@@ -781,6 +827,8 @@ interface SessionStepSnapshot {
   readonly gcPendingForTurn: boolean
   countedGc: boolean
   countedJobWaitPoll: boolean
+  countedToolInfraRetry: boolean
+  countedToolInfraAbort: boolean
   filteredToolsDelta: number
 }
 
@@ -790,6 +838,8 @@ interface SessionState {
   trace: NativeTrace
   readonly consumedTagKeys: Set<string>
   stepCursor: number
+  lastDispatchedStepIdx: number | null
+  toolInfraRetriesForStep: number
   completed: boolean
   awaitingUserTurn: boolean
   chainCount: number
@@ -820,6 +870,8 @@ export type ResolvedReplayTurn =
       readonly turnNumber: number
       readonly isJobWaitPoll: boolean
       readonly rollbackToken?: number
+      readonly isToolInfraRetry?: boolean
+      readonly isToolInfraAbort?: boolean
       readonly reasoning: string
       readonly content: string
       readonly toolCalls: readonly CanonicalToolCall[]
@@ -835,6 +887,8 @@ export class SessionCursorStore {
   private readonly rollingGcIntervalTurns: number
   private readonly statefulProjectRatio: number
   private readonly sseIntegrityMarker: boolean
+  private readonly toolErrorPolicy: ToolErrorPolicy
+  private readonly maxToolInfraRetries: number
   private readonly rng: () => number
   private readonly sessions = new Map<string, SessionState>()
 
@@ -842,6 +896,8 @@ export class SessionCursorStore {
   private sessionsEvicted = 0
   private sessionChainsTotal = 0
   private jobWaitPollsEmitted = 0
+  private toolInfraRetriesEmitted = 0
+  private toolInfraAbortsEmitted = 0
   private undeclaredToolsFiltered = 0
   private stepRollbacksTotal = 0
   private maxTurnDepthObserved = 0
@@ -858,6 +914,16 @@ export class SessionCursorStore {
       DEFAULT_MAX_JOB_WAIT_POLLS,
       1,
       'maxJobWaitPolls',
+    )
+    this.toolErrorPolicy =
+      config.toolErrorPolicy !== undefined
+        ? validateToolErrorPolicy(config.toolErrorPolicy)
+        : DEFAULT_TOOL_ERROR_POLICY
+    this.maxToolInfraRetries = validatePositiveFiniteBound(
+      config.maxToolInfraRetries,
+      DEFAULT_MAX_TOOL_INFRA_RETRIES,
+      0,
+      'maxToolInfraRetries',
     )
     const seedVal = config.seed ?? 20261231
     if (typeof seedVal !== 'number' || !Number.isFinite(seedVal)) {
@@ -895,6 +961,10 @@ export class SessionCursorStore {
     sessionsEvicted: number
     sessionChainsTotal: number
     jobWaitPollsEmitted: number
+    toolErrorPolicy: ToolErrorPolicy
+    maxToolInfraRetries: number
+    toolInfraRetriesEmitted: number
+    toolInfraAbortsEmitted: number
     undeclaredToolsFiltered: number
     stepRollbacksTotal: number
     maxTurnDepthObserved: number
@@ -910,6 +980,10 @@ export class SessionCursorStore {
       sessionsEvicted: this.sessionsEvicted,
       sessionChainsTotal: this.sessionChainsTotal,
       jobWaitPollsEmitted: this.jobWaitPollsEmitted,
+      toolErrorPolicy: this.toolErrorPolicy,
+      maxToolInfraRetries: this.maxToolInfraRetries,
+      toolInfraRetriesEmitted: this.toolInfraRetriesEmitted,
+      toolInfraAbortsEmitted: this.toolInfraAbortsEmitted,
       undeclaredToolsFiltered: this.undeclaredToolsFiltered,
       stepRollbacksTotal: this.stepRollbacksTotal,
       maxTurnDepthObserved: this.maxTurnDepthObserved,
@@ -931,6 +1005,8 @@ export class SessionCursorStore {
     }
     const snap = state.lastSnapshot
     state.stepCursor = snap.stepCursor
+    state.lastDispatchedStepIdx = snap.lastDispatchedStepIdx
+    state.toolInfraRetriesForStep = snap.toolInfraRetriesForStep
     state.completed = snap.completed
     state.awaitingUserTurn = snap.awaitingUserTurn
     state.turnNumber = snap.turnNumber
@@ -943,6 +1019,12 @@ export class SessionCursorStore {
     }
     if (snap.countedJobWaitPoll) {
       this.jobWaitPollsEmitted = Math.max(0, this.jobWaitPollsEmitted - 1)
+    }
+    if (snap.countedToolInfraRetry) {
+      this.toolInfraRetriesEmitted = Math.max(0, this.toolInfraRetriesEmitted - 1)
+    }
+    if (snap.countedToolInfraAbort) {
+      this.toolInfraAbortsEmitted = Math.max(0, this.toolInfraAbortsEmitted - 1)
     }
     if (snap.filteredToolsDelta > 0) {
       this.undeclaredToolsFiltered = Math.max(0, this.undeclaredToolsFiltered - snap.filteredToolsDelta)
@@ -1023,6 +1105,8 @@ export class SessionCursorStore {
     state.lastRollbackToken = state.mutationSeq
     state.lastSnapshot = {
       stepCursor: state.stepCursor,
+      lastDispatchedStepIdx: state.lastDispatchedStepIdx,
+      toolInfraRetriesForStep: state.toolInfraRetriesForStep,
       completed: state.completed,
       awaitingUserTurn: state.awaitingUserTurn,
       turnNumber: state.turnNumber,
@@ -1032,6 +1116,8 @@ export class SessionCursorStore {
       gcPendingForTurn: state.gcPendingForTurn,
       countedGc: false,
       countedJobWaitPoll: false,
+      countedToolInfraRetry: false,
+      countedToolInfraAbort: false,
       filteredToolsDelta: 0,
     }
     return state.mutationSeq
@@ -1146,6 +1232,8 @@ export class SessionCursorStore {
         trace,
         consumedTagKeys,
         stepCursor: initialCursor,
+        lastDispatchedStepIdx: null,
+        toolInfraRetriesForStep: 0,
         completed: false,
         awaitingUserTurn: false,
         chainCount: 0,
@@ -1185,6 +1273,8 @@ export class SessionCursorStore {
         state.trace = nextTrace
         state.consumedTagKeys.add(explicitTagKey)
         state.stepCursor = 0
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         state.completed = false
         state.awaitingUserTurn = false
         state.pendingJobId = null
@@ -1205,6 +1295,8 @@ export class SessionCursorStore {
           : this.drawCompatibleTrace(canonical, state.trace.id)
         state.trace = nextTrace
         state.stepCursor = 0
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         state.completed = false
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
@@ -1217,10 +1309,14 @@ export class SessionCursorStore {
         state.turnNumber++
         state.turnStepsEmitted = 0
         state.awaitingUserTurn = false
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         this.maxTurnDepthObserved = Math.max(this.maxTurnDepthObserved, state.turnNumber)
       } else if (!headerSessionId && !explicitTag && !hasConversationLoop && state.completed) {
         // Stateless fingerprint caller starting a brand-new conversation with identical prompt
         state.stepCursor = 0
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         state.completed = false
         state.awaitingUserTurn = false
         state.turnStepsEmitted = 0
@@ -1235,7 +1331,98 @@ export class SessionCursorStore {
     // Snapshot pre-step state AFTER turn transitions so midstream abort rollback replays the exact step.
     const rollbackToken = this.capturePreStepSnapshot(state)
 
-    // Case 4 (INV-4, P0-2 & P0-4 fixed): Real DSH background job wait state machine
+    const totalSteps = state.trace.steps.length
+    const hashPrefix = crypto
+      .createHash('sha1')
+      .update(`${sessionKey}|c${state.chainCount}|${state.trace.id}`)
+      .digest('hex')
+      .slice(0, 10)
+    const isStatefulProjectTrace = state.trace.id.startsWith(STATEFUL_PROJECT_TRACE_PREFIX)
+    const shouldIsolateThisTrace =
+      this.isolateExecutablePaths && state.trace.datasetId === 'sandbox-executable' && !isStatefulProjectTrace
+
+    const applyIsolationIfNeeded = (calls: CanonicalToolCall[]): CanonicalToolCall[] => {
+      if (!shouldIsolateThisTrace) return calls
+      return isolateExecutableStepToolCalls(calls, {
+        sessionTag: state.sessionTag,
+        turnNumber: state.turnNumber,
+      }).map((tc) =>
+        Buffer.byteLength(tc.arguments, 'utf8') > MAX_TOOL_ARGS_BYTES
+          ? {
+              ...tc,
+              arguments: boundJsonObjectToMaxBytes(safeParseJsonObject(tc.arguments), MAX_TOOL_ARGS_BYTES),
+            }
+          : tc,
+      )
+    }
+
+    // Case 4A (INV-S6 + P1-5 + P2-5): Sandbox infrastructure failure awareness — evaluated BEFORE
+    // background job polling so a parallel tool call that hit 429/OOM is never masked by a sibling job.
+    // Retries the failed step up to `maxToolInfraRetries` times, and if infra failure persists, aborts
+    // honestly with `[MOCK_LLM_TOOL_INFRA_FAILURE]` and advances `stepCursor = totalSteps` so non-fresh-user
+    // turns can never resurrect an aborted trace.
+    if (this.toolErrorPolicy === 'aware' && !state.completed && state.lastDispatchedStepIdx !== null) {
+      const infraErr = detectToolInfraError(canonical.messages)
+      if (infraErr !== null) {
+        state.pendingJobId = null
+        state.jobWaitPollsForStep = 0
+        const failedIdx = state.lastDispatchedStepIdx
+        const failedStep = state.trace.steps[failedIdx]
+        if (failedStep && state.toolInfraRetriesForStep < this.maxToolInfraRetries) {
+          const retryAttempt = state.toolInfraRetriesForStep + 1
+          let adaptedRetryCalls = adaptStepToolCalls({
+            step: failedStep,
+            declaredTools: canonical.tools,
+            callIdPrefix: `call_${hashPrefix}_s${failedIdx}_r${retryAttempt}`,
+            normalizeContainerPaths: this.normalizeContainerPaths,
+          })
+          if (adaptedRetryCalls.length > 0) {
+            adaptedRetryCalls = applyIsolationIfNeeded(adaptedRetryCalls)
+            state.toolInfraRetriesForStep = retryAttempt
+            state.turnStepsEmitted++
+            this.toolInfraRetriesEmitted++
+            if (state.lastSnapshot) state.lastSnapshot.countedToolInfraRetry = true
+            return {
+              kind: 'turn',
+              sessionKey,
+              trace: state.trace,
+              stepIndex: failedIdx,
+              turnNumber: state.turnNumber,
+              isJobWaitPoll: false,
+              rollbackToken,
+              isToolInfraRetry: true,
+              reasoning: `Tool execution hit sandbox infrastructure error (${infraErr}); retrying step ${failedIdx + 1}/${totalSteps} (attempt ${retryAttempt}/${this.maxToolInfraRetries}).`,
+              content: '',
+              toolCalls: adaptedRetryCalls,
+              promptTokensHint: failedStep.usage?.promptTokens,
+            }
+          }
+        }
+        state.completed = true
+        state.awaitingUserTurn = false
+        state.stepCursor = totalSteps
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
+        state.turnStepsEmitted++
+        this.toolInfraAbortsEmitted++
+        if (state.lastSnapshot) state.lastSnapshot.countedToolInfraAbort = true
+        return {
+          kind: 'turn',
+          sessionKey,
+          trace: state.trace,
+          stepIndex: failedIdx,
+          turnNumber: state.turnNumber,
+          isJobWaitPoll: false,
+          rollbackToken,
+          isToolInfraAbort: true,
+          reasoning: `Sandbox infrastructure error persisted after ${this.maxToolInfraRetries} retr${this.maxToolInfraRetries === 1 ? 'y' : 'ies'}: ${infraErr}. Aborting trace honestly.`,
+          content: `${MOCK_LLM_TOOL_INFRA_FAILURE_MARKER} Trace "${state.trace.id}" step ${failedIdx + 1}/${totalSteps} aborted due to sandbox infrastructure failure: ${infraErr}`,
+          toolCalls: [],
+        }
+      }
+    }
+
+    // Case 4B (INV-4, P0-2 & P0-4 fixed): Real DSH background job wait state machine
     if (!state.completed) {
       const bgCheck = detectPendingBackgroundJob(canonical.messages, state.pendingJobId)
       if (bgCheck.jobId) {
@@ -1276,13 +1463,7 @@ export class SessionCursorStore {
       }
     }
 
-    const hashPrefix = crypto
-      .createHash('sha1')
-      .update(`${sessionKey}|c${state.chainCount}|${state.trace.id}`)
-      .digest('hex')
-      .slice(0, 10)
-
-    // Case 4B (INV-S2): Optional Rolling GC cleanup step at start of periodic isolated turns
+    // Case 4C (INV-S2): Optional Rolling GC cleanup step at start of periodic isolated turns
     if (!state.completed && state.gcPendingForTurn) {
       state.gcPendingForTurn = false
       const gcStep = buildRollingGcStep(state.sessionTag, state.turnNumber)
@@ -1311,13 +1492,8 @@ export class SessionCursorStore {
       }
     }
 
-    // Case 5 (INV-1 + INV-5 + INV-S2 + P1-7 + P1-8 + P2-5 + R4-P1-1): Advance cursor through recorded steps
-    const totalSteps = state.trace.steps.length
-    const isStatefulProjectTrace = state.trace.id.startsWith(STATEFUL_PROJECT_TRACE_PREFIX)
-    const shouldIsolateThisTrace =
-      this.isolateExecutablePaths && state.trace.datasetId === 'sandbox-executable' && !isStatefulProjectTrace
-
-    while (state.stepCursor < totalSteps) {
+    // Case 5 (INV-1 + INV-5 + INV-S2 + P1-5 + P1-7 + P1-8 + P2-5 + R4-P1-1): Advance cursor through recorded steps
+    while (!state.completed && state.stepCursor < totalSteps) {
       const idx = state.stepCursor
       const step = state.trace.steps[idx]!
       state.stepCursor = idx + 1
@@ -1336,19 +1512,9 @@ export class SessionCursorStore {
       }
 
       if (adaptedCalls.length > 0) {
-        if (shouldIsolateThisTrace) {
-          adaptedCalls = isolateExecutableStepToolCalls(adaptedCalls, {
-            sessionTag: state.sessionTag,
-            turnNumber: state.turnNumber,
-          }).map((tc) =>
-            Buffer.byteLength(tc.arguments, 'utf8') > MAX_TOOL_ARGS_BYTES
-              ? {
-                  ...tc,
-                  arguments: boundJsonObjectToMaxBytes(safeParseJsonObject(tc.arguments), MAX_TOOL_ARGS_BYTES),
-                }
-              : tc,
-          )
-        }
+        adaptedCalls = applyIsolationIfNeeded(adaptedCalls)
+        state.lastDispatchedStepIdx = idx
+        state.toolInfraRetriesForStep = 0
         state.turnStepsEmitted++
         return {
           kind: 'turn',
@@ -1373,6 +1539,8 @@ export class SessionCursorStore {
 
       // Pure text stop step: P2-5 ONLY mark `state.completed = true` on the final step so multi-turn
       // recorded traces with intermediate text stops continue naturally on subsequent user turns!
+      state.lastDispatchedStepIdx = null
+      state.toolInfraRetriesForStep = 0
       const rawContent =
         step.content.trim().length > 0 ? step.content : pickLastTextContent(state.trace).content
       if (isLastStep) {
@@ -1402,6 +1570,8 @@ export class SessionCursorStore {
 
     // Cursor already at or past trace end -> emit clean final stop
     state.completed = true
+    state.lastDispatchedStepIdx = null
+    state.toolInfraRetriesForStep = 0
     const finalText = pickLastTextContent(state.trace)
     state.turnStepsEmitted++
     const finalContent = attachIntegrity

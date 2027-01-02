@@ -1575,6 +1575,83 @@ test('C5 Clean-Audit Round-10 Regression (R10-P2-1): stateful-project uniqueTrac
       'rollbackStep must restore undeclaredToolsFiltered to 0 on midstream abort',
     )
   }
+
+  // Merge integration (INV-S6 + INV-S2 + INV-S4): toolErrorPolicy='aware' retries preserve path isolation
+  // and rollbackStep restores toolInfraRetriesForStep + toolInfraRetriesEmitted + toolInfraAbortsEmitted
+  const awareStore = new SessionCursorStore(cat, {
+    toolErrorPolicy: 'aware',
+    maxToolInfraRetries: 1,
+    isolateExecutablePaths: true,
+    rollingGcIntervalTurns: 0,
+  })
+  const execTrace = cat.traces.find(
+    (t) => t.datasetId === 'sandbox-executable' && t.steps[0]!.toolCalls.length > 0,
+  )!
+  const stdTools = STANDARD_TOOLS.map((t) => ({ name: t.function.name, properties: t.function.parameters.properties }))
+  const hAware = { 'x-session-id': 'sess-aware-iso' }
+  const firstStep = awareStore.resolveTurn(hAware, {
+    protocol: 'openai-chat',
+    model: 'mock-llm-v1',
+    stream: true,
+    messages: [{ role: 'user', content: `[TRACE|${execTrace.id}|aware1]\nRun` }],
+    tools: stdTools,
+    rawBody: {},
+  })
+  assert.equal(firstStep.kind, 'turn')
+  assert.ok(firstStep.kind === 'turn' && firstStep.toolCalls[0]!.arguments.includes('bench_runs/'))
+
+  const infraFailMsgs = [
+    { role: 'user' as const, content: `[TRACE|${execTrace.id}|aware1]\nRun` },
+    { role: 'assistant' as const, content: '' },
+    { role: 'tool' as const, content: 'dsh-sandbox-proxy: Sandbox execution queue full (HTTP 429)' },
+  ]
+  const retryStep = awareStore.resolveTurn(hAware, {
+    protocol: 'openai-chat',
+    model: 'mock-llm-v1',
+    stream: true,
+    messages: infraFailMsgs,
+    tools: stdTools,
+    rawBody: {},
+  })
+  assert.equal(retryStep.kind, 'turn')
+  if (retryStep.kind === 'turn') {
+    assert.equal(retryStep.isToolInfraRetry, true)
+    assert.ok(
+      retryStep.toolCalls[0]!.arguments.includes('bench_runs/'),
+      `Retried step must retain dynamic path isolation, got: ${retryStep.toolCalls[0]!.arguments}`,
+    )
+    assert.equal(awareStore.getStats().toolInfraRetriesEmitted, 1)
+    assert.equal(awareStore.rollbackStep(retryStep.sessionKey, retryStep.rollbackToken), true)
+    assert.equal(awareStore.getStats().toolInfraRetriesEmitted, 0, 'rollbackStep must decrement toolInfraRetriesEmitted')
+  }
+  // Re-issuing after rollback still retries cleanly (toolInfraRetriesForStep restored to 0)
+  const retryAgain = awareStore.resolveTurn(hAware, {
+    protocol: 'openai-chat',
+    model: 'mock-llm-v1',
+    stream: true,
+    messages: infraFailMsgs,
+    tools: stdTools,
+    rawBody: {},
+  })
+  assert.equal(retryAgain.kind, 'turn')
+  assert.equal(retryAgain.kind === 'turn' ? retryAgain.isToolInfraRetry : false, true)
+  // Second infra failure exceeds maxToolInfraRetries=1 -> honest abort, rollback restores counter
+  const abortStep = awareStore.resolveTurn(hAware, {
+    protocol: 'openai-chat',
+    model: 'mock-llm-v1',
+    stream: true,
+    messages: [...infraFailMsgs, { role: 'assistant', content: '' }, { role: 'tool', content: 'Sandbox execution queue full' }],
+    tools: stdTools,
+    rawBody: {},
+  })
+  assert.equal(abortStep.kind, 'turn')
+  if (abortStep.kind === 'turn') {
+    assert.equal(abortStep.isToolInfraAbort, true)
+    assert.ok(abortStep.content.includes('[MOCK_LLM_TOOL_INFRA_FAILURE]'))
+    assert.equal(awareStore.getStats().toolInfraAbortsEmitted, 1)
+    assert.equal(awareStore.rollbackStep(abortStep.sessionKey, abortStep.rollbackToken), true)
+    assert.equal(awareStore.getStats().toolInfraAbortsEmitted, 0, 'rollbackStep must decrement toolInfraAbortsEmitted')
+  }
 })
 
 

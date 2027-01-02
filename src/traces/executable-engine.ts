@@ -25,11 +25,28 @@ import {
 import type { CanonicalToolCall } from '../protocols/types.js'
 
 export const EXECUTABLE_ISOLATION_ROOT = 'bench_runs'
+export const STATEFUL_PROJECT_TRACE_PREFIX = 'exec:stateful:'
 export const SSE_INTEGRITY_ANCHOR_RE = /\n?\[SSE_OK\|t=(\d+)\|s=(\d+)\|h=([0-9a-f]{8})\]\s*$/
 
 const WORK_DIR_RE = /(?<![a-zA-Z0-9_/-])(\.\/)?(work_[a-z0-9_]+)/g
+const WORK_DIR_PATH_IN_CONTENT_RE = /(?<![a-zA-Z0-9_/-])(\.\/)?(work_[a-z0-9_]+)(?=\/)/g
 const TMP_DSH_RE = /(?<![a-zA-Z0-9_-])\/tmp\/dsh_([a-zA-Z0-9_.-]+)/g
 const USER_ENV_CLI_RE = /(?<![a-zA-Z0-9_-])dsh[-_]cli[-_]([a-zA-Z0-9_-]+)/g
+
+const PATH_OR_COMMAND_ARG_KEYS = new Set([
+  'path',
+  'file_path',
+  'filePath',
+  'target_path',
+  'old_path',
+  'new_path',
+  'directory',
+  'cwd',
+  'workdir',
+  'pattern',
+  'command',
+  'cmd',
+])
 
 export function deriveSessionTag(sessionKey: string): string {
   return crypto.createHash('sha256').update(sessionKey, 'utf8').digest('hex').slice(0, 8)
@@ -43,15 +60,23 @@ export function formatTurnPrefix(turnNumber: number): string {
 /**
  * Rewrites hardcoded `work_*`, `./work_*`, `/tmp/dsh_*`, and `dsh-cli-*` identifiers inside a string
  * into collision-free per-session, per-turn isolated paths. Idempotent on already-isolated strings.
+ * When `contentOnly === true` (e.g. `write.content` / `edit.new_string`), only path-shaped `work_<name>/...`
+ * references are rewritten so source-code identifiers like `def work_step(x):` are never corrupted.
  */
-export function isolateExecutableText(text: string, sessionTag: string, turnNumber: number): string {
+export function isolateExecutableText(
+  text: string,
+  sessionTag: string,
+  turnNumber: number,
+  contentOnly = false,
+): string {
   if (!text) return text
   const turnPrefix = formatTurnPrefix(turnNumber)
   const scopedTmpPrefix = `/tmp/dsh_${sessionTag}_`
   const scopedCliPrefix = `dsh-cli-${sessionTag}-`
 
+  const workRe = contentOnly ? WORK_DIR_PATH_IN_CONTENT_RE : WORK_DIR_RE
   let out = text.replace(
-    WORK_DIR_RE,
+    workRe,
     (_full, dotSlash: string | undefined, workDir: string) =>
       `${dotSlash ?? ''}${EXECUTABLE_ISOLATION_ROOT}/${sessionTag}/${turnPrefix}_${workDir}`,
   )
@@ -66,17 +91,18 @@ export function isolateExecutableText(text: string, sessionTag: string, turnNumb
   return out
 }
 
-function isolateJsonValue(value: unknown, sessionTag: string, turnNumber: number): unknown {
+function isolateJsonValue(value: unknown, sessionTag: string, turnNumber: number, keyName?: string): unknown {
   if (typeof value === 'string') {
-    return isolateExecutableText(value, sessionTag, turnNumber)
+    const contentOnly = keyName !== undefined && !PATH_OR_COMMAND_ARG_KEYS.has(keyName)
+    return isolateExecutableText(value, sessionTag, turnNumber, contentOnly)
   }
   if (Array.isArray(value)) {
-    return value.map((item) => isolateJsonValue(item, sessionTag, turnNumber))
+    return value.map((item) => isolateJsonValue(item, sessionTag, turnNumber, keyName))
   }
   if (value && typeof value === 'object') {
     const next: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      next[k] = isolateJsonValue(v, sessionTag, turnNumber)
+      next[k] = isolateJsonValue(v, sessionTag, turnNumber, k)
     }
     return next
   }
@@ -99,7 +125,7 @@ export function isolateExecutableStepToolCalls(
     } catch {
       return {
         ...tc,
-        arguments: isolateExecutableText(tc.arguments, scope.sessionTag, scope.turnNumber),
+        arguments: isolateExecutableText(tc.arguments, scope.sessionTag, scope.turnNumber, false),
       }
     }
   })
@@ -270,7 +296,7 @@ export function buildStatefulProjectTurnTrace(sessionTag: string, turnNumber: nu
     const readmeMd = `# Stateful Stress Project (${sessionTag})\n\nBootstrapped on turn 1.\n`
 
     return mkTrace({
-      id: `exec:stateful:${sessionTag}:t0001`,
+      id: `${STATEFUL_PROJECT_TRACE_PREFIX}${sessionTag}:t0001`,
       category: 'coding-terminal',
       title: `[Stateful Project] Turn 1 Bootstrap (${sessionTag})`,
       initialPrompt: `Bootstrap stateful Python repository in ${repo}, initialize git, and verify baseline pytest.`,
@@ -349,7 +375,7 @@ export function buildStatefulProjectTurnTrace(sessionTag: string, turnNumber: nu
       : `${repo}/tests/test_core.py ${repo}/tests/test_${modId}.py`
 
   return mkTrace({
-    id: `exec:stateful:${sessionTag}:t${String(safeTurn).padStart(4, '0')}`,
+    id: `${STATEFUL_PROJECT_TRACE_PREFIX}${sessionTag}:t${String(safeTurn).padStart(4, '0')}`,
     category: 'coding-terminal',
     title: `[Stateful Project] Turn ${safeTurn} Add ${modId}`,
     initialPrompt: `Add ${modId} to ${repo}, register it in pkg/registry.py, verify tests, and commit.`,

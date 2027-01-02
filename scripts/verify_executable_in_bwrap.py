@@ -152,10 +152,31 @@ def run_trace(
     }
 
 
-def isolate_text(text: str, sid_tag: str, turn_num: int) -> str:
+PATH_OR_COMMAND_ARG_KEYS = {
+    "path",
+    "file_path",
+    "filePath",
+    "target_path",
+    "old_path",
+    "new_path",
+    "directory",
+    "cwd",
+    "workdir",
+    "pattern",
+    "command",
+    "cmd",
+}
+
+
+def isolate_text(text: str, sid_tag: str, turn_num: int, content_only: bool = False) -> str:
     turn_prefix = f"t{turn_num:04d}"
+    work_pat = (
+        r"(?<![a-zA-Z0-9_/-])(\./)?(work_[a-z0-9_]+)(?=/)"
+        if content_only
+        else r"(?<![a-zA-Z0-9_/-])(\./)?(work_[a-z0-9_]+)"
+    )
     out = re.sub(
-        r"(?<![a-zA-Z0-9_/-])(\./)?(work_[a-z0-9_]+)",
+        work_pat,
         lambda m: f"{m.group(1) or ''}bench_runs/{sid_tag}/{turn_prefix}_{m.group(2)}",
         text,
     )
@@ -172,13 +193,14 @@ def isolate_text(text: str, sid_tag: str, turn_num: int) -> str:
     return out
 
 
-def isolate_value(val: Any, sid_tag: str, turn_num: int) -> Any:
+def isolate_value(val: Any, sid_tag: str, turn_num: int, key_name: str | None = None) -> Any:
     if isinstance(val, str):
-        return isolate_text(val, sid_tag, turn_num)
+        content_only = key_name is not None and key_name not in PATH_OR_COMMAND_ARG_KEYS
+        return isolate_text(val, sid_tag, turn_num, content_only=content_only)
     if isinstance(val, list):
-        return [isolate_value(v, sid_tag, turn_num) for v in val]
+        return [isolate_value(v, sid_tag, turn_num, key_name=key_name) for v in val]
     if isinstance(val, dict):
-        return {k: isolate_value(v, sid_tag, turn_num) for k, v in val.items()}
+        return {k: isolate_value(v, sid_tag, turn_num, key_name=k) for k, v in val.items()}
     return val
 
 

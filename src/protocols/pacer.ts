@@ -154,26 +154,28 @@ export async function writeWithBackpressure(
   const started = performance.now()
   if (tracker) tracker.events++
 
-  await new Promise<void>((resolve) => {
+  const alive = await new Promise<boolean>((resolve) => {
     let settled = false
-    const done = () => {
+    const finish = (canContinue: boolean) => {
       if (settled) return
       settled = true
-      res.off('drain', done)
-      res.off('close', done)
-      res.off('error', done)
-      res.off('finish', done)
-      resolve()
+      res.off('drain', onDrain)
+      res.off('close', onAbort)
+      res.off('error', onAbort)
+      res.off('finish', onAbort)
+      resolve(canContinue)
     }
-    res.once('drain', done)
-    res.once('close', done)
-    res.once('error', done)
-    res.once('finish', done)
-    if (isResponseDisconnected(res)) done()
+    const onDrain = () => finish(!isResponseDisconnected(res))
+    const onAbort = () => finish(false)
+    res.once('drain', onDrain)
+    res.once('close', onAbort)
+    res.once('error', onAbort)
+    res.once('finish', onAbort)
+    if (isResponseDisconnected(res)) finish(false)
   })
 
   if (tracker) tracker.waitMs += Math.max(0, performance.now() - started)
-  return !isResponseDisconnected(res)
+  return alive && !isResponseDisconnected(res)
 }
 
 export function writeSseData(res: ServerResponse, payload: unknown): boolean {

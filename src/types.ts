@@ -340,7 +340,7 @@ export interface MockLlmServerConfig {
   readonly maxRequestBytes?: number
   /** HTTP Keep-Alive timeout in milliseconds (>= 65_000 avoids Node default 5s race with upstream proxies). Default: 65_000. */
   readonly keepAliveTimeoutMs?: number
-  /** HTTP request timeout in milliseconds (`0` disables Node's 5-min cap for long-horizon SSE streams). Default: 0. */
+  /** HTTP request timeout in milliseconds (bounds receiving request headers/body; `server.timeout = 0` keeps SSE responses open indefinitely). Default: 60_000. */
   readonly requestTimeoutMs?: number
 }
 

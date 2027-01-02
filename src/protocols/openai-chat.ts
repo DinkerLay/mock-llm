@@ -55,7 +55,7 @@ interface OpenAiChatRequestBody {
 
 export function sendOpenAiError(res: ServerResponse, err: ProtocolErrorShape): void {
   if (res.headersSent) {
-    if (!res.writableEnded) res.end()
+    if (!res.writableEnded && !res.destroyed) res.destroy()
     return
   }
   const openAiType =
@@ -243,7 +243,7 @@ export async function sendOpenAiChatCompletion(
       aborted,
       clientDisconnected: !aborted,
       backpressureEvents: bp.events,
-      backpressureWaitMs: Math.round(bp.waitMs),
+      backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
     }
   }
 
@@ -447,7 +447,7 @@ export async function sendOpenAiChatCompletion(
     aborted: false,
     clientDisconnected: false,
     backpressureEvents: bp.events,
-    backpressureWaitMs: Math.round(bp.waitMs),
+    backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
   }
 }
 

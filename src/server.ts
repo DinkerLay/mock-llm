@@ -29,6 +29,7 @@ import {
   extractExplicitTag,
   SessionCursorStore,
 } from './session-store.js'
+import { STATEFUL_PROJECT_TRACE_PREFIX } from './traces/executable-engine.js'
 import {
   CassetteStore,
   computeRequestFingerprint,
@@ -73,7 +74,7 @@ const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024 // 64 MiB ceiling (supports 5
 const MIN_REQUEST_BYTES = 1024
 const MAX_REQUEST_BYTES_CEILING = 512 * 1024 * 1024
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000
-const DEFAULT_REQUEST_TIMEOUT_MS = 0
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const MAX_HTTP_TIMEOUT_MS = 2_147_483_647
 const MAX_KEEP_ALIVE_TIMEOUT_MS = MAX_HTTP_TIMEOUT_MS - 1_000
 
@@ -533,7 +534,10 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       return
     }
 
-    uniqueTracesSeen.add(resolved.trace.id)
+    const canonicalTraceId = resolved.trace.id.startsWith(STATEFUL_PROJECT_TRACE_PREFIX)
+      ? `${STATEFUL_PROJECT_TRACE_PREFIX}project`
+      : resolved.trace.id
+    uniqueTracesSeen.add(canonicalTraceId)
     uniqueDatasetsSeen.add(resolved.trace.datasetId)
     uniqueCategoriesSeen.add(resolved.trace.category)
 
@@ -582,15 +586,15 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         abortMidstream: shouldAbortMidstream,
         meta: canonical.meta,
       }
-      if (resolved.toolCalls.length > 0) {
-        toolCallsEmitted += resolved.toolCalls.length
-      }
       const stats = await codec.sendCompletion(res, plan)
       if (stats.aborted) injectedMidstreamAbortCount++
       if (stats.aborted || stats.clientDisconnected) {
         rollbackOnce()
       } else {
         deliveredCleanly = true
+        if (resolved.toolCalls.length > 0) {
+          toolCallsEmitted += resolved.toolCalls.length
+        }
       }
       commitResponseChainIfApplicable(canonical, completionId, plan, stats)
       recordStreamCompletion(
@@ -1168,21 +1172,39 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
                     message: err instanceof Error ? err.message : String(err),
                   }
 
+        if (err instanceof PayloadTooLargeError && !res.headersSent) {
+          // `readJsonBody` paused the socket with unread bytes; force Connection: close & tear down
+          // after flushing 413 so keep-alive pools never reuse a stalled socket (R6-P1-4).
+          res.setHeader('connection', 'close')
+          res.once('finish', () => {
+            req.socket?.end()
+            const sock = req.socket
+            if (sock && !sock.destroyed) {
+              setTimeout(() => {
+                if (!sock.destroyed) sock.destroy()
+              }, 50).unref()
+            }
+          })
+        }
+
         if (activeCodec) {
           activeCodec.sendError(res, errorShape)
         } else if (!res.headersSent) {
           res.writeHead(errorShape.status, { 'content-type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify({ error: errorShape.message }))
-        } else if (!res.writableEnded) {
-          res.end()
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy()
         }
       }
     })()
   })
 
   // INV-S4: Hardened HTTP server timeouts for long-horizon 100-200 turn SSE sessions.
+  // `server.timeout = 0` guarantees SSE response streams never hit socket inactivity timeouts,
+  // while `server.headersTimeout <= server.requestTimeout` (60s default) enforces Slowloris protection on Node 22.
+  server.timeout = 0
   server.keepAliveTimeout = keepAliveTimeoutMs
-  server.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, 66_000)
+  server.headersTimeout = requestTimeoutMs > 0 ? Math.min(60_000, requestTimeoutMs) : 60_000
   server.requestTimeout = requestTimeoutMs
 
   await new Promise<void>((resolve, reject) => {

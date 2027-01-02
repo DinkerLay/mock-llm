@@ -68,7 +68,7 @@ interface AnthropicRequestBody {
 
 export function sendAnthropicError(res: ServerResponse, err: ProtocolErrorShape): void {
   if (res.headersSent) {
-    if (!res.writableEnded) res.end()
+    if (!res.writableEnded && !res.destroyed) res.destroy()
     return
   }
   const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' }

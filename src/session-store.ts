@@ -51,7 +51,7 @@ const JOB_TERMINAL_STATUS_RE = /\[status:\s*(?:completed|failed|killed|exited|ca
 // `@deepseek-ai/dsh-sandbox`, `remote-sandbox-plugin`, `sandbox-runner`, or `bwrap` — intentionally
 // excludes normal user command non-zero exits (e.g. pytest/gcc/grep exit 1/2) so TDD traces never false-positive.
 const SANDBOX_INFRA_ERROR_RE =
-  /(?:dsh-sandbox-proxy:(?!\s*refusing execution outside user workspace)\s*[^\r\n]+|no sandbox backend is usable on this host[^\r\n]*|No online(?: heavy)? sandbox nodes available[^\r\n]*|dsh-remote-sandbox:\s*no sandbox endpoints[^\r\n]*|Sandbox execution queue(?:d timeout| full)[^\r\n]*|Sandbox runner queue full[^\r\n]*|(?:^|\n|Runner failure:\s*)bwrap:[^\r\n]+|(?:dsh-sandbox:\s*)?sandbox killed(?::\s*exceeded per-command memory limit|\s*\(exit 137)[^\r\n]*|bwrap sandbox setup failure\s*\(exit 126\)|dsh-sandbox:\s*Terminated by cluster administrator)/i
+  /(?:dsh-sandbox-proxy:(?!\s*refusing execution outside user workspace)\s*[^\r\n]+|no sandbox backend is usable on this host[^\r\n]*|No online(?: heavy)? sandbox nodes available[^\r\n]*|dsh-remote-sandbox:\s*no sandbox endpoints[^\r\n]*|Sandbox execution queue(?:d timeout| full)[^\r\n]*|Sandbox runner queue full[^\r\n]*|(?:^|\n|Runner failure:\s*)bwrap:[^\r\n]+|(?:dsh-sandbox:\s*)?sandbox killed(?::\s*exceeded per-command memory limit|\s*\(exit 137)[^\r\n]*|(?:dsh-sandbox:\s*)?sandbox terminated by (?:SIGKILL|SIGXCPU)[^\r\n]*|bwrap sandbox setup failure\s*\(exit 126\)|dsh-sandbox:\s*Terminated by cluster administrator)/i
 
 // INV-2: Purposes that represent main agent turns (any OTHER non-empty `x-dsh-purpose` is auxiliary!)
 const MAIN_CONVERSATION_PURPOSES = new Set([
@@ -1073,7 +1073,70 @@ export class SessionCursorStore {
       // even if `canonical.messages` shrank due to DSH context compaction, we NEVER rewind `state.stepCursor`!
     }
 
-    // Case 4 (INV-4, P0-2 & P0-4 fixed): Real DSH background job wait state machine
+    const totalSteps = state.trace.steps.length
+    const hashPrefix = crypto
+      .createHash('sha1')
+      .update(`${sessionKey}|c${state.chainCount}|${state.trace.id}`)
+      .digest('hex')
+      .slice(0, 10)
+
+    // Case 4A (INV-S6 + P1-5 + P2-5): Sandbox infrastructure failure awareness — evaluated BEFORE
+    // background job polling so a parallel tool call that hit 429/OOM is never masked by a sibling job.
+    // Retries the failed step up to `maxToolInfraRetries` times, and if infra failure persists, aborts
+    // honestly with `[MOCK_LLM_TOOL_INFRA_FAILURE]` and advances `stepCursor = totalSteps` so non-fresh-user
+    // turns can never resurrect an aborted trace.
+    if (this.toolErrorPolicy === 'aware' && !state.completed && state.lastDispatchedStepIdx !== null) {
+      const infraErr = detectToolInfraError(canonical.messages)
+      if (infraErr !== null) {
+        state.pendingJobId = null
+        state.jobWaitPollsForStep = 0
+        const failedIdx = state.lastDispatchedStepIdx
+        const failedStep = state.trace.steps[failedIdx]
+        if (failedStep && state.toolInfraRetriesForStep < this.maxToolInfraRetries) {
+          const retryAttempt = state.toolInfraRetriesForStep + 1
+          const adaptedRetryCalls = adaptStepToolCalls({
+            step: failedStep,
+            declaredTools: canonical.tools,
+            callIdPrefix: `call_${hashPrefix}_s${failedIdx}_r${retryAttempt}`,
+            normalizeContainerPaths: this.normalizeContainerPaths,
+          })
+          if (adaptedRetryCalls.length > 0) {
+            state.toolInfraRetriesForStep = retryAttempt
+            this.toolInfraRetriesEmitted++
+            return {
+              kind: 'turn',
+              sessionKey,
+              trace: state.trace,
+              stepIndex: failedIdx,
+              isJobWaitPoll: false,
+              isToolInfraRetry: true,
+              reasoning: `Tool execution hit sandbox infrastructure error (${infraErr}); retrying step ${failedIdx + 1}/${totalSteps} (attempt ${retryAttempt}/${this.maxToolInfraRetries}).`,
+              content: '',
+              toolCalls: adaptedRetryCalls,
+              promptTokensHint: failedStep.usage?.promptTokens,
+            }
+          }
+        }
+        state.completed = true
+        state.stepCursor = totalSteps
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
+        this.toolInfraAbortsEmitted++
+        return {
+          kind: 'turn',
+          sessionKey,
+          trace: state.trace,
+          stepIndex: failedIdx,
+          isJobWaitPoll: false,
+          isToolInfraAbort: true,
+          reasoning: `Sandbox infrastructure error persisted after ${this.maxToolInfraRetries} retr${this.maxToolInfraRetries === 1 ? 'y' : 'ies'}: ${infraErr}. Aborting trace honestly.`,
+          content: `${MOCK_LLM_TOOL_INFRA_FAILURE_MARKER} Trace "${state.trace.id}" step ${failedIdx + 1}/${totalSteps} aborted due to sandbox infrastructure failure: ${infraErr}`,
+          toolCalls: [],
+        }
+      }
+    }
+
+    // Case 4B (INV-4, P0-2 & P0-4 fixed): Real DSH background job wait state machine
     if (!state.completed) {
       const bgCheck = detectPendingBackgroundJob(canonical.messages, state.pendingJobId)
       if (bgCheck.jobId) {
@@ -1110,66 +1173,8 @@ export class SessionCursorStore {
       }
     }
 
-    const totalSteps = state.trace.steps.length
-    const hashPrefix = crypto
-      .createHash('sha1')
-      .update(`${sessionKey}|c${state.chainCount}|${state.trace.id}`)
-      .digest('hex')
-      .slice(0, 10)
-
-    // Case 4B (INV-S6): Sandbox infrastructure failure awareness — retry failed step up to
-    // `maxToolInfraRetries` times, and if infra failure persists, abort honestly with
-    // `[MOCK_LLM_TOOL_INFRA_FAILURE]` instead of blindly replaying the remaining script.
-    if (this.toolErrorPolicy === 'aware' && !state.completed && state.lastDispatchedStepIdx !== null) {
-      const infraErr = detectToolInfraError(canonical.messages)
-      if (infraErr !== null) {
-        const failedIdx = state.lastDispatchedStepIdx
-        const failedStep = state.trace.steps[failedIdx]
-        if (failedStep && state.toolInfraRetriesForStep < this.maxToolInfraRetries) {
-          const retryAttempt = state.toolInfraRetriesForStep + 1
-          const adaptedRetryCalls = adaptStepToolCalls({
-            step: failedStep,
-            declaredTools: canonical.tools,
-            callIdPrefix: `call_${hashPrefix}_s${failedIdx}_r${retryAttempt}`,
-            normalizeContainerPaths: this.normalizeContainerPaths,
-          })
-          if (adaptedRetryCalls.length > 0) {
-            state.toolInfraRetriesForStep = retryAttempt
-            this.toolInfraRetriesEmitted++
-            return {
-              kind: 'turn',
-              sessionKey,
-              trace: state.trace,
-              stepIndex: failedIdx,
-              isJobWaitPoll: false,
-              isToolInfraRetry: true,
-              reasoning: `Tool execution hit sandbox infrastructure error (${infraErr}); retrying step ${failedIdx + 1}/${totalSteps} (attempt ${retryAttempt}/${this.maxToolInfraRetries}).`,
-              content: '',
-              toolCalls: adaptedRetryCalls,
-              promptTokensHint: failedStep.usage?.promptTokens,
-            }
-          }
-        }
-        state.completed = true
-        state.lastDispatchedStepIdx = null
-        state.toolInfraRetriesForStep = 0
-        this.toolInfraAbortsEmitted++
-        return {
-          kind: 'turn',
-          sessionKey,
-          trace: state.trace,
-          stepIndex: failedIdx,
-          isJobWaitPoll: false,
-          isToolInfraAbort: true,
-          reasoning: `Sandbox infrastructure error persisted after ${this.maxToolInfraRetries} retr${this.maxToolInfraRetries === 1 ? 'y' : 'ies'}: ${infraErr}. Aborting trace honestly.`,
-          content: `${MOCK_LLM_TOOL_INFRA_FAILURE_MARKER} Trace "${state.trace.id}" step ${failedIdx + 1}/${totalSteps} aborted due to sandbox infrastructure failure: ${infraErr}`,
-          toolCalls: [],
-        }
-      }
-    }
-
-    // Case 5 (INV-1 + INV-5 + P2-5): Advance cursor through recorded steps
-    while (state.stepCursor < totalSteps) {
+    // Case 5 (INV-1 + INV-5 + P2-5 + P1-5): Advance cursor through recorded steps (ONLY when not completed)
+    while (!state.completed && state.stepCursor < totalSteps) {
       const idx = state.stepCursor
       const step = state.trace.steps[idx]!
       state.stepCursor = idx + 1

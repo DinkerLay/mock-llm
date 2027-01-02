@@ -1403,7 +1403,74 @@ test('INV-S6: toolErrorPolicy aware retries once on sandbox infra errors, aborts
   } finally {
     await srv.close()
   }
+
+  // 4. Round-1 Regressions (P1-5 + P2-5):
+  // 4a. P2-5: `sandbox terminated by SIGKILL (OOM/CPU limit)` is detected as infra error
+  assert.ok(
+    detectToolInfraError([
+      { role: 'tool', content: 'dsh-sandbox: sandbox terminated by SIGKILL (OOM/CPU limit)\n[exit code: 137]' },
+    ])?.includes('sandbox terminated by SIGKILL'),
+  )
+
+  // 4b. P1-5: Aborted trace NEVER resurrects on subsequent non-fresh-user turn (e.g. <system-reminder>)
+  const storeResurrect = new SessionCursorStore(catalog, { toolErrorPolicy: 'aware', maxToolInfraRetries: 0 })
+  storeResurrect.resolveTurn(
+    { 'x-session-id': 'sess-no-resurrect' },
+    mkReq([{ role: 'user', content: `[TRACE|${multiStepTrace.id}|nr1] start` }]),
+  )
+  const abTurn = storeResurrect.resolveTurn(
+    { 'x-session-id': 'sess-no-resurrect' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|nr1] start` },
+      { role: 'assistant', content: '' },
+      { role: 'tool', content: 'dsh-sandbox-proxy: all 1 sandbox candidates unavailable (HTTP 429)' },
+    ]),
+  )
+  assert.equal(abTurn.kind, 'turn')
+  if (abTurn.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(abTurn.isToolInfraAbort, true)
+
+  // Delayed <system-reminder> arrives (isFreshUserFollowUp === false) -> MUST NOT resume steps 1..N!
+  const afterAbort = storeResurrect.resolveTurn(
+    { 'x-session-id': 'sess-no-resurrect' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|nr1] start` },
+      { role: 'assistant', content: abTurn.content },
+      { role: 'user', content: '<system-reminder>Background job j1 finished</system-reminder>' },
+    ]),
+  )
+  assert.equal(afterAbort.kind, 'turn')
+  if (afterAbort.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(afterAbort.toolCalls.length, 0, 'Aborted trace must never resurrect tool calls on non-fresh user message')
+
+  // 4c. P2-5: Parallel tool step with BOTH a background job AND a 429 failure catches the 429 instead of masking it
+  const storeParallel = new SessionCursorStore(catalog, { toolErrorPolicy: 'aware', maxToolInfraRetries: 0 })
+  const declaredWithJob: CanonicalToolDefinition[] = [
+    ...declaredTools,
+    { name: 'job_output', properties: { job_id: { type: 'string' }, wait: { type: 'boolean' } } },
+  ]
+  storeParallel.resolveTurn(
+    { 'x-session-id': 'sess-par' },
+    { ...mkReq([{ role: 'user', content: `[TRACE|${multiStepTrace.id}|par1] start` }]), tools: declaredWithJob },
+  )
+  const parRes = storeParallel.resolveTurn(
+    { 'x-session-id': 'sess-par' },
+    {
+      ...mkReq([
+        { role: 'user', content: `[TRACE|${multiStepTrace.id}|par1] start` },
+        { role: 'assistant', content: '' },
+        { role: 'tool', content: '[still running after 30s; moved to background job job_99]' },
+        { role: 'tool', content: 'dsh-sandbox-proxy: all 1 sandbox candidates unavailable (HTTP 429)' },
+      ]),
+      tools: declaredWithJob,
+    },
+  )
+  assert.equal(parRes.kind, 'turn')
+  if (parRes.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(parRes.isToolInfraAbort, true)
+  assert.equal(parRes.isJobWaitPoll, false)
 })
+
 
 
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { startMockLlmServer } from '../src/index.js'
+import { startMockLlmServer, type CanonicalRequest } from '../src/index.js'
 
 const FULL_DSH_TOOLS = [
   {
@@ -1148,5 +1148,262 @@ test('estimateTraceDuration, /v1/traces/stats, and duration-filtered /v1/traces/
     await srv.close()
   }
 })
+
+test('INV-S6: toolErrorPolicy aware retries once on sandbox infra errors, aborts honestly with marker, and ignores normal exit 1', async () => {
+  const {
+    detectToolInfraError,
+    MOCK_LLM_TOOL_INFRA_FAILURE_MARKER,
+    SessionCursorStore,
+    validateToolErrorPolicy,
+  } = await import('../src/session-store.js')
+  const { TraceCatalog } = await import('../src/traces/catalog.js')
+  const { startMockLlmServer } = await import('../src/server.js')
+
+  // 1. Unit tests for `detectToolInfraError`
+  assert.ok(
+    detectToolInfraError([
+      { role: 'assistant', content: '' },
+      { role: 'tool', content: '[stderr]\ndsh-sandbox-proxy: all 1 sandbox candidates unavailable (HTTP 429)\n[exit code: 126]' },
+      { role: 'user', content: '<system-reminder>Time check</system-reminder>' },
+    ])?.includes('dsh-sandbox-proxy: all 1 sandbox candidates unavailable'),
+  )
+  assert.ok(
+    detectToolInfraError([
+      { role: 'tool', content: 'dsh-sandbox: Sandbox execution queue full (48/48)\n[exit code: 126]' },
+    ])?.includes('Sandbox execution queue full'),
+  )
+  assert.ok(
+    detectToolInfraError([
+      { role: 'tool', content: 'dsh-sandbox: sandbox killed: exceeded per-command memory limit (1024 MB)\n[exit code: 137]' },
+    ])?.includes('exceeded per-command memory limit'),
+  )
+  assert.ok(
+    detectToolInfraError([
+      { role: 'tool', content: 'sandbox mode "workspace-write" is requested but no sandbox backend is usable on this host; Runner failure: bwrap: execvp failed' },
+    ])?.includes('no sandbox backend is usable'),
+  )
+  // Normal command failures & policy denials MUST NOT trigger infra abort
+  assert.equal(
+    detectToolInfraError([
+      { role: 'tool', content: 'FAILED tests/test_calc.py::test_div - AssertionError\n[exit code: 1]' },
+    ]),
+    null,
+  )
+  assert.equal(
+    detectToolInfraError([
+      { role: 'tool', content: 'dsh-sandbox-proxy: refusing execution outside user workspace (/etc)\n[exit code: 126]' },
+    ]),
+    null,
+  )
+  // Prior infra error before a newer assistant+clean tool turn must NOT re-trigger
+  assert.equal(
+    detectToolInfraError([
+      { role: 'tool', content: 'Sandbox execution queue full (48/48)' },
+      { role: 'assistant', content: 'retrying' },
+      { role: 'tool', content: 'all 5 tests passed' },
+    ]),
+    null,
+  )
+  // Invalid policy fails loud
+  assert.throws(() => validateToolErrorPolicy('invalid-policy'), /Invalid toolErrorPolicy/)
+
+  // 2. SessionCursorStore state machine tests
+  const catalog = new TraceCatalog({ profile: 'starter' })
+  const multiStepTrace = catalog.traces.find(
+    (t) => t.steps.length >= 2 && t.steps[0]!.toolCalls.length > 0,
+  )
+  assert.ok(multiStepTrace, 'Starter catalog must include a multi-step tool trace')
+  const declaredTools: CanonicalToolDefinition[] = [
+    { name: 'bash', properties: { command: { type: 'string' } } },
+    { name: 'read', properties: { path: { type: 'string' } } },
+    { name: 'write', properties: { path: { type: 'string' }, content: { type: 'string' } } },
+    { name: 'edit', properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } } },
+    { name: 'grep', properties: { pattern: { type: 'string' } } },
+    { name: 'glob', properties: { pattern: { type: 'string' } } },
+  ]
+  const mkReq = (messages: CanonicalRequest['messages']): CanonicalRequest => ({
+    protocol: 'openai-chat',
+    model: 'mock-llm-v1',
+    stream: false,
+    messages,
+    tools: declaredTools,
+    rawBody: {},
+  })
+
+  // 2a. Aware mode: transient infra error -> retries step 0 with fresh callId -> recovers and advances to step 1
+  const storeAware = new SessionCursorStore(catalog, { toolErrorPolicy: 'aware', maxToolInfraRetries: 1 })
+  const t0 = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-recover' },
+    mkReq([{ role: 'user', content: `[TRACE|${multiStepTrace.id}|rec1] start` }]),
+  )
+  assert.equal(t0.kind, 'turn')
+  if (t0.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(t0.stepIndex, 0)
+  assert.ok(t0.toolCalls.length > 0)
+
+  const tRetry = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-recover' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|rec1] start` },
+      { role: 'assistant', content: '', toolCalls: t0.toolCalls },
+      { role: 'tool', content: 'dsh-sandbox-proxy: all 1 sandbox candidates unavailable (HTTP 429)\n[exit code: 126]' },
+    ]),
+  )
+  assert.equal(tRetry.kind, 'turn')
+  if (tRetry.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(tRetry.stepIndex, 0)
+  assert.equal(tRetry.isToolInfraRetry, true)
+  assert.equal(tRetry.toolCalls.length, t0.toolCalls.length)
+  assert.notEqual(tRetry.toolCalls[0]!.id, t0.toolCalls[0]!.id, 'Retry must emit a fresh unique tool call ID')
+
+  const tNext = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-recover' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|rec1] start` },
+      { role: 'assistant', content: '', toolCalls: tRetry.toolCalls },
+      { role: 'tool', content: 'OK output' },
+    ]),
+  )
+  assert.equal(tNext.kind, 'turn')
+  if (tNext.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(tNext.stepIndex, 1)
+  assert.equal(tNext.isToolInfraAbort, undefined)
+  assert.equal(storeAware.getStats().toolInfraRetriesEmitted, 1)
+  assert.equal(storeAware.getStats().toolInfraAbortsEmitted, 0)
+
+  // 2b. Aware mode: persistent infra error -> retries once -> aborts honestly with [MOCK_LLM_TOOL_INFRA_FAILURE]
+  const a0 = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-abort' },
+    mkReq([{ role: 'user', content: `[TRACE|${multiStepTrace.id}|ab1] start` }]),
+  )
+  assert.equal(a0.kind, 'turn')
+  const aRetry = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-abort' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|ab1] start` },
+      { role: 'assistant', content: '' },
+      { role: 'tool', content: 'dsh-sandbox: Sandbox execution queue full (48/48)\n[exit code: 126]' },
+    ]),
+  )
+  assert.equal(aRetry.kind, 'turn')
+  if (aRetry.kind === 'turn') assert.equal(aRetry.isToolInfraRetry, true)
+
+  const aAbort = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-abort' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|ab1] start` },
+      { role: 'assistant', content: '' },
+      { role: 'tool', content: 'dsh-sandbox: Sandbox execution queued timeout after 60000ms\n[exit code: 126]' },
+    ]),
+  )
+  assert.equal(aAbort.kind, 'turn')
+  if (aAbort.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(aAbort.isToolInfraAbort, true)
+  assert.equal(aAbort.toolCalls.length, 0)
+  assert.ok(aAbort.content.includes(MOCK_LLM_TOOL_INFRA_FAILURE_MARKER))
+  assert.equal(storeAware.getStats().toolInfraAbortsEmitted, 1)
+
+  // 2c. Aware mode: normal exit 1 (TDD red pytest) advances cleanly without retry or abort
+  const n0 = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-tdd' },
+    mkReq([{ role: 'user', content: `[TRACE|${multiStepTrace.id}|tdd1] start` }]),
+  )
+  assert.equal(n0.kind, 'turn')
+  const n1 = storeAware.resolveTurn(
+    { 'x-session-id': 'sess-tdd' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|tdd1] start` },
+      { role: 'assistant', content: '' },
+      { role: 'tool', content: '1 failed in 0.12s\n[exit code: 1]' },
+    ]),
+  )
+  assert.equal(n1.kind, 'turn')
+  if (n1.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(n1.stepIndex, 1)
+  assert.equal(n1.isToolInfraRetry, undefined)
+  assert.equal(n1.isToolInfraAbort, undefined)
+
+  // 2d. Blind mode: legacy behavior unconditionally advances cursor
+  const storeBlind = new SessionCursorStore(catalog, { toolErrorPolicy: 'blind' })
+  storeBlind.resolveTurn(
+    { 'x-session-id': 'sess-blind' },
+    mkReq([{ role: 'user', content: `[TRACE|${multiStepTrace.id}|bl1] start` }]),
+  )
+  const b1 = storeBlind.resolveTurn(
+    { 'x-session-id': 'sess-blind' },
+    mkReq([
+      { role: 'user', content: `[TRACE|${multiStepTrace.id}|bl1] start` },
+      { role: 'assistant', content: '' },
+      { role: 'tool', content: 'dsh-sandbox: Sandbox execution queue full (48/48)\n[exit code: 126]' },
+    ]),
+  )
+  assert.equal(b1.kind, 'turn')
+  if (b1.kind !== 'turn') throw new Error('expected turn')
+  assert.equal(b1.stepIndex, 1)
+  assert.equal(storeBlind.getStats().toolInfraRetriesEmitted, 0)
+  assert.equal(storeBlind.getStats().toolInfraAbortsEmitted, 0)
+
+  // 3. Live HTTP /health & /metrics expose tool-error telemetry
+  const srv = await startMockLlmServer({
+    host: '127.0.0.1',
+    port: 0,
+    modelId: 'mock-llm-v1',
+    ttftMs: 0,
+    tokPerSec: 0,
+    selection: { profile: 'starter' },
+    sessions: { toolErrorPolicy: 'aware', maxToolInfraRetries: 0 },
+  })
+  try {
+    const base = `http://${srv.host}:${srv.port}`
+    const h0 = (await (await fetch(`${base}/health`)).json()) as {
+      toolErrorPolicy: string
+      maxToolInfraRetries: number
+      toolInfraAbortsEmitted: number
+    }
+    assert.equal(h0.toolErrorPolicy, 'aware')
+    assert.equal(h0.maxToolInfraRetries, 0)
+    assert.equal(h0.toolInfraAbortsEmitted, 0)
+
+    const chatHeaders = { 'content-type': 'application/json', 'x-session-id': 'http-abort-1' }
+    const toolsPayload = declaredTools.map((t) => ({
+      type: 'function',
+      function: { name: t.name, parameters: { type: 'object', properties: t.properties ?? {} } },
+    }))
+    const r1 = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: chatHeaders,
+      body: JSON.stringify({
+        model: 'mock-llm-v1',
+        stream: false,
+        tools: toolsPayload,
+        messages: [{ role: 'user', content: `[TRACE|${multiStepTrace.id}|ha1] go` }],
+      }),
+    })
+    assert.equal(r1.status, 200)
+    const r2 = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: chatHeaders,
+      body: JSON.stringify({
+        model: 'mock-llm-v1',
+        stream: false,
+        tools: toolsPayload,
+        messages: [
+          { role: 'user', content: `[TRACE|${multiStepTrace.id}|ha1] go` },
+          { role: 'assistant', content: '' },
+          { role: 'tool', tool_call_id: 'c1', content: 'dsh-sandbox-proxy: all 1 sandbox candidates unavailable (HTTP 429)' },
+        ],
+      }),
+    })
+    assert.equal(r2.status, 200)
+    const j2 = (await r2.json()) as { choices: Array<{ message: { content: string } }> }
+    assert.ok(j2.choices[0]!.message.content.includes(MOCK_LLM_TOOL_INFRA_FAILURE_MARKER))
+
+    const metricsTxt = await (await fetch(`${base}/metrics`)).text()
+    assert.ok(metricsTxt.includes('mock_llm_tool_infra_aborts_total 1'))
+  } finally {
+    await srv.close()
+  }
+})
+
 
 

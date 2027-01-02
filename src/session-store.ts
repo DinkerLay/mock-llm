@@ -26,13 +26,17 @@ import {
   type CanonicalToolCall,
   type CanonicalToolDefinition,
 } from './protocols/index.js'
-import type { NativeTrace, SessionStoreConfig, TraceStep, TraceToolCall } from './types.js'
+import type { NativeTrace, SessionStoreConfig, ToolErrorPolicy, TraceStep, TraceToolCall } from './types.js'
 import { createMulberry32, type TraceCatalog } from './traces/catalog.js'
 
 const DEFAULT_MAX_SESSIONS = 10_000
 const DEFAULT_TTL_MS = 30 * 60_000
 const DEFAULT_MAX_JOB_WAIT_POLLS = 8
+const DEFAULT_TOOL_ERROR_POLICY: ToolErrorPolicy = 'aware'
+const DEFAULT_MAX_TOOL_INFRA_RETRIES = 1
 export const MAX_TOOL_ARGS_BYTES = 256 * 1024
+export const MOCK_LLM_TOOL_INFRA_FAILURE_MARKER = '[MOCK_LLM_TOOL_INFRA_FAILURE]'
+export const ALL_TOOL_ERROR_POLICIES: readonly ToolErrorPolicy[] = ['aware', 'blind'] as const
 
 const TRACE_TAG_RE = /\[TRACE\|([^|\]]+)\|([a-zA-Z0-9._-]+)\]/
 const LEGACY_TAG_RE = /\[(?:MOCK|WORK|BENCH)\|([^|\]]+)\|([a-zA-Z0-9._-]+)(?:\|[^|\]]+)?(?:\|(\d+))?\]/
@@ -42,6 +46,12 @@ const BG_JOB_START_RE =
   /\[still running after [^\]]*?;\s*moved to background job\s+([a-zA-Z0-9._:-]+)\]|^started background job\s+([a-zA-Z0-9._:-]+)(?:\s|$)/im
 const JOB_RUNNING_STATUS_RE = /\[status:\s*(?:running|stopping)(?:\s*,[^\]]*)?\]/i
 const JOB_TERMINAL_STATUS_RE = /\[status:\s*(?:completed|failed|killed|exited|cancelled|error)(?:\s*,[^\]]*)?\]/i
+
+// INV-S6: Unambiguous sandbox infrastructure failure signatures emitted by `dsh-sandbox-proxy`,
+// `@deepseek-ai/dsh-sandbox`, `remote-sandbox-plugin`, `sandbox-runner`, or `bwrap` — intentionally
+// excludes normal user command non-zero exits (e.g. pytest/gcc/grep exit 1/2) so TDD traces never false-positive.
+const SANDBOX_INFRA_ERROR_RE =
+  /(?:dsh-sandbox-proxy:(?!\s*refusing execution outside user workspace)\s*[^\r\n]+|no sandbox backend is usable on this host[^\r\n]*|No online(?: heavy)? sandbox nodes available[^\r\n]*|dsh-remote-sandbox:\s*no sandbox endpoints[^\r\n]*|Sandbox execution queue(?:d timeout| full)[^\r\n]*|Sandbox runner queue full[^\r\n]*|(?:^|\n|Runner failure:\s*)bwrap:[^\r\n]+|(?:dsh-sandbox:\s*)?sandbox killed(?::\s*exceeded per-command memory limit|\s*\(exit 137)[^\r\n]*|bwrap sandbox setup failure\s*\(exit 126\)|dsh-sandbox:\s*Terminated by cluster administrator)/i
 
 // INV-2: Purposes that represent main agent turns (any OTHER non-empty `x-dsh-purpose` is auxiliary!)
 const MAIN_CONVERSATION_PURPOSES = new Set([
@@ -282,6 +292,40 @@ export function detectPendingBackgroundJobId(
   activePendingJobId: string | null = null,
 ): string | null {
   return detectPendingBackgroundJob(messages, activePendingJobId).jobId
+}
+
+export function validateToolErrorPolicy(raw: string): ToolErrorPolicy {
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'aware' || normalized === 'blind') return normalized
+  throw new Error(
+    `Invalid toolErrorPolicy "${raw}": expected one of ${ALL_TOOL_ERROR_POLICIES.join(', ')}`,
+  )
+}
+
+/**
+ * INV-S6: Inspects trailing contiguous `tool` messages (skipping trailing DSH `<system-reminder>` /
+ * time-context injected `user` messages) for unambiguous sandbox infrastructure failures
+ * (429 queue full, queue timeout, proxy unavailable, bwrap setup error, cgroup OOM kill).
+ *
+ * Intentionally ignores normal non-zero command exits (e.g. pytest/gcc/grep exit 1) so authentic
+ * multi-step TDD / edit-and-retry traces continue normally.
+ */
+export function detectToolInfraError(messages: readonly CanonicalMessage[]): string | null {
+  let sawAnyTool = false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m) continue
+    if (!sawAnyTool && m.role === 'user' && isSystemInjectedUserMessage(m.content)) {
+      continue
+    }
+    if (m.role !== 'tool') break
+    sawAnyTool = true
+    const match = SANDBOX_INFRA_ERROR_RE.exec(m.content)
+    if (match) {
+      return match[0].replace(/[\r\n]+/g, ' ').trim().slice(0, 180)
+    }
+  }
+  return null
 }
 
 function findDeclaredToolByExactOrCi(
@@ -731,6 +775,8 @@ interface SessionState {
   trace: NativeTrace
   readonly consumedTagKeys: Set<string>
   stepCursor: number
+  lastDispatchedStepIdx: number | null
+  toolInfraRetriesForStep: number
   completed: boolean
   chainCount: number
   pendingJobId: string | null
@@ -751,6 +797,8 @@ export type ResolvedReplayTurn =
       readonly trace: NativeTrace
       readonly stepIndex: number
       readonly isJobWaitPoll: boolean
+      readonly isToolInfraRetry?: boolean
+      readonly isToolInfraAbort?: boolean
       readonly reasoning: string
       readonly content: string
       readonly toolCalls: readonly CanonicalToolCall[]
@@ -762,6 +810,8 @@ export class SessionCursorStore {
   private readonly ttlMs: number
   private readonly maxJobWaitPolls: number
   private readonly normalizeContainerPaths: boolean
+  private readonly toolErrorPolicy: ToolErrorPolicy
+  private readonly maxToolInfraRetries: number
   private readonly rng: () => number
   private readonly sessions = new Map<string, SessionState>()
 
@@ -769,6 +819,8 @@ export class SessionCursorStore {
   private sessionsEvicted = 0
   private sessionChainsTotal = 0
   private jobWaitPollsEmitted = 0
+  private toolInfraRetriesEmitted = 0
+  private toolInfraAbortsEmitted = 0
   private undeclaredToolsFiltered = 0
 
   constructor(
@@ -782,6 +834,16 @@ export class SessionCursorStore {
       DEFAULT_MAX_JOB_WAIT_POLLS,
       1,
       'maxJobWaitPolls',
+    )
+    this.toolErrorPolicy =
+      config.toolErrorPolicy !== undefined
+        ? validateToolErrorPolicy(config.toolErrorPolicy)
+        : DEFAULT_TOOL_ERROR_POLICY
+    this.maxToolInfraRetries = validatePositiveFiniteBound(
+      config.maxToolInfraRetries,
+      DEFAULT_MAX_TOOL_INFRA_RETRIES,
+      0,
+      'maxToolInfraRetries',
     )
     const seedVal = config.seed ?? 20261231
     if (typeof seedVal !== 'number' || !Number.isFinite(seedVal)) {
@@ -803,6 +865,10 @@ export class SessionCursorStore {
     sessionsEvicted: number
     sessionChainsTotal: number
     jobWaitPollsEmitted: number
+    toolErrorPolicy: ToolErrorPolicy
+    maxToolInfraRetries: number
+    toolInfraRetriesEmitted: number
+    toolInfraAbortsEmitted: number
     undeclaredToolsFiltered: number
   } {
     this.pruneExpired(Date.now(), 64)
@@ -814,6 +880,10 @@ export class SessionCursorStore {
       sessionsEvicted: this.sessionsEvicted,
       sessionChainsTotal: this.sessionChainsTotal,
       jobWaitPollsEmitted: this.jobWaitPollsEmitted,
+      toolErrorPolicy: this.toolErrorPolicy,
+      maxToolInfraRetries: this.maxToolInfraRetries,
+      toolInfraRetriesEmitted: this.toolInfraRetriesEmitted,
+      toolInfraAbortsEmitted: this.toolInfraAbortsEmitted,
       undeclaredToolsFiltered: this.undeclaredToolsFiltered,
     }
   }
@@ -946,6 +1016,8 @@ export class SessionCursorStore {
         trace,
         consumedTagKeys,
         stepCursor: initialCursor,
+        lastDispatchedStepIdx: null,
+        toolInfraRetriesForStep: 0,
         completed: false,
         chainCount: 0,
         pendingJobId: null,
@@ -969,6 +1041,8 @@ export class SessionCursorStore {
         state.trace = nextTrace
         state.consumedTagKeys.add(explicitTagKey)
         state.stepCursor = 0
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         state.completed = false
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
@@ -979,6 +1053,8 @@ export class SessionCursorStore {
         const nextTrace = this.drawCompatibleTrace(canonical, state.trace.id)
         state.trace = nextTrace
         state.stepCursor = 0
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         state.completed = false
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
@@ -987,6 +1063,8 @@ export class SessionCursorStore {
       } else if (!headerSessionId && !explicitTag && !hasConversationLoop && state.completed) {
         // Stateless fingerprint caller starting a brand-new conversation with identical prompt
         state.stepCursor = 0
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
         state.completed = false
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
@@ -1032,7 +1110,6 @@ export class SessionCursorStore {
       }
     }
 
-    // Case 5 (INV-1 + INV-5 + P2-5): Advance cursor through recorded steps
     const totalSteps = state.trace.steps.length
     const hashPrefix = crypto
       .createHash('sha1')
@@ -1040,6 +1117,58 @@ export class SessionCursorStore {
       .digest('hex')
       .slice(0, 10)
 
+    // Case 4B (INV-S6): Sandbox infrastructure failure awareness — retry failed step up to
+    // `maxToolInfraRetries` times, and if infra failure persists, abort honestly with
+    // `[MOCK_LLM_TOOL_INFRA_FAILURE]` instead of blindly replaying the remaining script.
+    if (this.toolErrorPolicy === 'aware' && !state.completed && state.lastDispatchedStepIdx !== null) {
+      const infraErr = detectToolInfraError(canonical.messages)
+      if (infraErr !== null) {
+        const failedIdx = state.lastDispatchedStepIdx
+        const failedStep = state.trace.steps[failedIdx]
+        if (failedStep && state.toolInfraRetriesForStep < this.maxToolInfraRetries) {
+          const retryAttempt = state.toolInfraRetriesForStep + 1
+          const adaptedRetryCalls = adaptStepToolCalls({
+            step: failedStep,
+            declaredTools: canonical.tools,
+            callIdPrefix: `call_${hashPrefix}_s${failedIdx}_r${retryAttempt}`,
+            normalizeContainerPaths: this.normalizeContainerPaths,
+          })
+          if (adaptedRetryCalls.length > 0) {
+            state.toolInfraRetriesForStep = retryAttempt
+            this.toolInfraRetriesEmitted++
+            return {
+              kind: 'turn',
+              sessionKey,
+              trace: state.trace,
+              stepIndex: failedIdx,
+              isJobWaitPoll: false,
+              isToolInfraRetry: true,
+              reasoning: `Tool execution hit sandbox infrastructure error (${infraErr}); retrying step ${failedIdx + 1}/${totalSteps} (attempt ${retryAttempt}/${this.maxToolInfraRetries}).`,
+              content: '',
+              toolCalls: adaptedRetryCalls,
+              promptTokensHint: failedStep.usage?.promptTokens,
+            }
+          }
+        }
+        state.completed = true
+        state.lastDispatchedStepIdx = null
+        state.toolInfraRetriesForStep = 0
+        this.toolInfraAbortsEmitted++
+        return {
+          kind: 'turn',
+          sessionKey,
+          trace: state.trace,
+          stepIndex: failedIdx,
+          isJobWaitPoll: false,
+          isToolInfraAbort: true,
+          reasoning: `Sandbox infrastructure error persisted after ${this.maxToolInfraRetries} retr${this.maxToolInfraRetries === 1 ? 'y' : 'ies'}: ${infraErr}. Aborting trace honestly.`,
+          content: `${MOCK_LLM_TOOL_INFRA_FAILURE_MARKER} Trace "${state.trace.id}" step ${failedIdx + 1}/${totalSteps} aborted due to sandbox infrastructure failure: ${infraErr}`,
+          toolCalls: [],
+        }
+      }
+    }
+
+    // Case 5 (INV-1 + INV-5 + P2-5): Advance cursor through recorded steps
     while (state.stepCursor < totalSteps) {
       const idx = state.stepCursor
       const step = state.trace.steps[idx]!
@@ -1057,6 +1186,8 @@ export class SessionCursorStore {
       }
 
       if (adaptedCalls.length > 0) {
+        state.lastDispatchedStepIdx = idx
+        state.toolInfraRetriesForStep = 0
         return {
           kind: 'turn',
           sessionKey,
@@ -1078,6 +1209,8 @@ export class SessionCursorStore {
 
       // Pure text stop step: P2-5 ONLY mark `state.completed = true` on the final step so multi-turn
       // recorded traces with intermediate text stops continue naturally on subsequent user turns!
+      state.lastDispatchedStepIdx = null
+      state.toolInfraRetriesForStep = 0
       const content =
         step.content.trim().length > 0 ? step.content : pickLastTextContent(state.trace).content
       if (isLastStep) {
@@ -1098,6 +1231,8 @@ export class SessionCursorStore {
 
     // Cursor already at or past trace end -> emit clean final stop
     state.completed = true
+    state.lastDispatchedStepIdx = null
+    state.toolInfraRetriesForStep = 0
     const finalText = pickLastTextContent(state.trace)
     return {
       kind: 'turn',

@@ -266,6 +266,8 @@ export interface SampledTracePlan {
   readonly turns: readonly SampledTraceTurn[]
 }
 
+export type ToolErrorPolicy = 'aware' | 'blind'
+
 export interface SessionStoreConfig {
   /** Maximum concurrent tracked replay sessions before LRU eviction. Default: 10,000. */
   readonly maxSessions?: number
@@ -277,6 +279,15 @@ export interface SessionStoreConfig {
   readonly seed?: number
   /** Normalize container-absolute prefixes (`/app/`, `/workspace/`, `/testbed/`) in file tool args. Default: true. */
   readonly normalizeContainerPaths?: boolean
+  /**
+   * Reaction policy when a tool result reports a sandbox infrastructure failure (429 full, queue
+   * timeout, bwrap/OOM/exit 126): `'aware'` (default) retries the failed step up to
+   * `maxToolInfraRetries` times and aborts honestly with `[MOCK_LLM_TOOL_INFRA_FAILURE]`;
+   * `'blind'` preserves legacy unconditional cursor advancement.
+   */
+  readonly toolErrorPolicy?: ToolErrorPolicy
+  /** Max retries for the same step on sandbox infra failure when `toolErrorPolicy === 'aware'`. Default: 1. */
+  readonly maxToolInfraRetries?: number
 }
 
 export interface FaultInjectionConfig {

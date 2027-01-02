@@ -28,6 +28,7 @@ import {
   validateReasoningEffort,
 } from './protocols/index.js'
 import { startMockLlmServer } from './server.js'
+import { validateToolErrorPolicy } from './session-store.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -118,6 +119,8 @@ Serve Options:
   --max-sessions=10000           Bounded LRU session cursor cache capacity (env: MOCK_LLM_MAX_SESSIONS)
   --session-ttl-ms=1800000       Idle session cursor TTL in ms (env: MOCK_LLM_SESSION_TTL_MS)
   --max-job-wait-polls=8         Max consecutive job_output wait polls per step (env: MOCK_LLM_MAX_JOB_WAIT_POLLS)
+  --tool-error-policy=aware      Reaction to sandbox infra tool failures: aware|blind (env: MOCK_LLM_TOOL_ERROR_POLICY)
+  --max-tool-infra-retries=1     Max same-step retries on sandbox infra failure in aware mode (env: MOCK_LLM_MAX_TOOL_INFRA_RETRIES)
   --no-normalize-paths           Disable container-absolute (/app/, /workspace/) path normalization
   --cassette=./cassettes/a.jsonl Enable offline Record & Replay cassette store
   --record-upstream=URL          Proxy & record unmatched requests to upstream OpenAI/DeepSeek API
@@ -229,6 +232,15 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
     max: 100,
     integer: true,
   })
+  const rawToolErrorPolicy = flagStr(flags, 'tool-error-policy', 'MOCK_LLM_TOOL_ERROR_POLICY')
+  const toolErrorPolicy = rawToolErrorPolicy ? validateToolErrorPolicy(rawToolErrorPolicy) : 'aware'
+  const maxToolInfraRetries = parseNumberFlag(
+    flags,
+    'max-tool-infra-retries',
+    'MOCK_LLM_MAX_TOOL_INFRA_RETRIES',
+    1,
+    { min: 0, max: 5, integer: true },
+  )
 
   const cassettePath = flagStr(flags, 'cassette', 'MOCK_LLM_CASSETTE')
   const recordUpstreamUrl = flagStr(flags, 'record-upstream', 'MOCK_LLM_RECORD_UPSTREAM')
@@ -320,6 +332,8 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       maxSessions,
       ttlMs,
       maxJobWaitPolls,
+      toolErrorPolicy,
+      maxToolInfraRetries,
       ...(flags['no-normalize-paths'] ? { normalizeContainerPaths: false } : {}),
     },
     faults:
@@ -340,7 +354,7 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       : effectiveReasoning.effortLabel
   console.log(
     `[mock-llm v2] listening on http://${inst.host}:${inst.port} ` +
-      `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, reasoning=${reasoningDesc}, traces=${inst.catalog.traces.length}, maxSessions=${maxSessions})`,
+      `(model=${modelId}, profile=${profile}, speed=${tokPerSec} tok/s, ttft=${ttftMs}ms, reasoning=${reasoningDesc}, toolErrorPolicy=${toolErrorPolicy}(retries=${maxToolInfraRetries}), traces=${inst.catalog.traces.length}, maxSessions=${maxSessions})`,
   )
   console.log(
     `[mock-llm v2] protocols: openai-chat (/v1/chat/completions), anthropic-messages (/v1/messages), openai-responses (/v1/responses), gemini (/v1beta/models/:model:streamGenerateContent)`,

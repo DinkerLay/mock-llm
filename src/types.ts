@@ -43,11 +43,20 @@ export type TraceDatasetId =
   | 'memmate-tools'
   | 'memmate-finance'
 
-export type ProfileId = 'starter' | 'executable' | 'mit' | 'balanced' | 'coding' | 'non-coding' | 'full'
+export type ProfileId =
+  | 'starter'
+  | 'executable'
+  | 'stress-exec'
+  | 'mit'
+  | 'balanced'
+  | 'coding'
+  | 'non-coding'
+  | 'full'
 
 export const ALL_PROFILES: readonly ProfileId[] = [
   'starter',
   'executable',
+  'stress-exec',
   'mit',
   'balanced',
   'coding',
@@ -160,6 +169,8 @@ export interface TraceTimingParams {
   readonly tokPerSec?: number
   /** Mean simulated time-to-first-token per LLM step in milliseconds. Default: `320`. */
   readonly ttftMs?: number
+  /** Optional reasoning policy included in estimated token/duration calculation. */
+  readonly reasoning?: ReasoningConfig
 }
 
 export interface TraceDurationEstimate {
@@ -277,6 +288,14 @@ export interface SessionStoreConfig {
   readonly seed?: number
   /** Normalize container-absolute prefixes (`/app/`, `/workspace/`, `/testbed/`) in file tool args. Default: true. */
   readonly normalizeContainerPaths?: boolean
+  /** Dynamically rewrite executable trace directories/tmp/user-env paths into per-session, per-turn isolated paths. Default: true on `stress-exec` & `sandbox-executable` traces. */
+  readonly isolateExecutablePaths?: boolean
+  /** Emit a lightweight Rolling GC bash cleanup step every N turns inside isolated stress sessions (0 disables). Default: 10 on `stress-exec` profile. */
+  readonly rollingGcIntervalTurns?: number
+  /** Fraction [0..1] of new `stress-exec` sessions that automatically use incremental `stateful-project` evolution mode. Default: 0. */
+  readonly statefulProjectRatio?: number
+  /** Append deterministic `[SSE_OK|t=<turn>|s=<steps>|h=<sha8>]` integrity anchor to final stop step content. Default: true on `stress-exec` profile. */
+  readonly sseIntegrityMarker?: boolean
 }
 
 export interface FaultInjectionConfig {
@@ -317,6 +336,12 @@ export interface MockLlmServerConfig {
   readonly sessions?: SessionStoreConfig
   readonly faults?: FaultInjectionConfig
   readonly cassette?: RecordReplayConfig
+  /** Maximum JSON request payload size in bytes (supports 500K-1M token long-context payloads). Default: 64 MiB. */
+  readonly maxRequestBytes?: number
+  /** HTTP Keep-Alive timeout in milliseconds (>= 65_000 avoids Node default 5s race with upstream proxies). Default: 65_000. */
+  readonly keepAliveTimeoutMs?: number
+  /** HTTP request timeout in milliseconds (`0` disables Node's 5-min cap for long-horizon SSE streams). Default: 0. */
+  readonly requestTimeoutMs?: number
 }
 
 export interface CassetteEntry {

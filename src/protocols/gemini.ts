@@ -10,13 +10,16 @@
 
 import type { ServerResponse } from 'node:http'
 import {
+  createBackpressureTracker,
   estimateCompletionTokens,
+  isResponseDisconnected,
   MonotonicTokenPacer,
   safeParseJsonObject,
-  sleep,
+  sleepOrClose,
   splitIntoChunks,
-  writeSseData,
+  writeSseDataAsync,
   writeSseHeaders,
+  writeWithBackpressure,
 } from './pacer.js'
 import { MAX_REASONING_TOKENS_CEILING, validateReasoningEffort } from './reasoning.js'
 import {
@@ -397,8 +400,13 @@ export async function sendGeminiCompletion(
   const { completionTokens, reasoningTokens } = estimateCompletionTokens(plan)
   const useSse = plan.meta?.geminiSse === true
 
-  if (plan.ttftMs > 0) await sleep(plan.ttftMs)
-  if (res.writableEnded || res.destroyed) {
+  if (plan.ttftMs > 0) {
+    const alive = await sleepOrClose(plan.ttftMs, res)
+    if (!alive) {
+      return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
+    }
+  }
+  if (isResponseDisconnected(res)) {
     return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
   }
 
@@ -448,32 +456,47 @@ export async function sendGeminiCompletion(
     return { completionTokens, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: false }
   }
 
+  const pacer = new MonotonicTokenPacer(plan.tokPerSec)
+  const bp = createBackpressureTracker()
+  let framesEmitted = 0
+  let emittedContentOrTool = false
+
+  const disconnectedStats = (aborted: boolean): StreamDeliveryStats => {
+    const em = Math.max(1, Math.round(pacer.tokensEmitted))
+    return {
+      completionTokens: em,
+      pacedTokens: em,
+      streamSec: pacer.elapsedSec,
+      aborted,
+      clientDisconnected: !aborted,
+      backpressureEvents: bp.events,
+      backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
+    }
+  }
+
   if (useSse) {
     writeSseHeaders(res)
   } else {
     res.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
       'x-accel-buffering': 'no',
     })
-    res.write('[\n')
+    if (!(await writeWithBackpressure(res, '[\n', bp))) {
+      return disconnectedStats(false)
+    }
   }
 
-  const pacer = new MonotonicTokenPacer(plan.tokPerSec)
-  let framesEmitted = 0
-  let emittedContentOrTool = false
-
-  const emitChunk = (chunkObj: Record<string, unknown>): boolean => {
-    if (res.writableEnded || res.destroyed) return false
+  const emitChunk = async (chunkObj: Record<string, unknown>): Promise<boolean> => {
+    if (isResponseDisconnected(res)) return false
     if (useSse) {
-      const ok = writeSseData(res, chunkObj)
+      const ok = await writeSseDataAsync(res, chunkObj, bp)
       if (ok) framesEmitted++
       return ok
     }
-    res.write(`${framesEmitted > 0 ? ',\n' : ''}${JSON.stringify(chunkObj)}`)
-    framesEmitted++
-    return true
+    const ok = await writeWithBackpressure(res, `${framesEmitted > 0 ? ',\n' : ''}${JSON.stringify(chunkObj)}`, bp)
+    if (ok) framesEmitted++
+    return ok
   }
 
   const maybeAbort = (preTerminal = false): boolean => {
@@ -484,20 +507,9 @@ export async function sendGeminiCompletion(
     return false
   }
 
-  const disconnectedStats = (aborted: boolean): StreamDeliveryStats => {
-    const em = Math.max(1, Math.round(pacer.tokensEmitted))
-    return {
-      completionTokens: em,
-      pacedTokens: em,
-      streamSec: pacer.elapsedSec,
-      aborted,
-      clientDisconnected: !aborted,
-    }
-  }
-
   // 1. Thought chunks (`thought: true`)
   for (const chunk of splitIntoChunks(plan.reasoning)) {
-    const ok = emitChunk({
+    const ok = await emitChunk({
       responseId: plan.id,
       modelVersion: plan.model,
       candidates: [
@@ -507,15 +519,15 @@ export async function sendGeminiCompletion(
         },
       ],
     })
+    if (!ok) return disconnectedStats(false)
     emittedContentOrTool = true
-    const aborted = maybeAbort()
-    if (!ok || aborted) return disconnectedStats(aborted)
-    await pacer.pace(chunk)
+    if (maybeAbort()) return disconnectedStats(true)
+    if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
   }
 
   // 2. Text content chunks
   for (const chunk of splitIntoChunks(plan.content)) {
-    const ok = emitChunk({
+    const ok = await emitChunk({
       responseId: plan.id,
       modelVersion: plan.model,
       candidates: [
@@ -525,10 +537,10 @@ export async function sendGeminiCompletion(
         },
       ],
     })
+    if (!ok) return disconnectedStats(false)
     emittedContentOrTool = true
-    const aborted = maybeAbort()
-    if (!ok || aborted) return disconnectedStats(aborted)
-    await pacer.pace(chunk)
+    if (maybeAbort()) return disconnectedStats(true)
+    if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
   }
 
   // 3. Function call chunks (Gemini delivers each functionCall as a complete object; pace slices cleanly)
@@ -537,11 +549,11 @@ export async function sendGeminiCompletion(
       if (plan.paceArgs) {
         const paceSlices = splitIntoChunks(tc.name + tc.arguments)
         for (const slice of paceSlices) {
-          if (res.writableEnded || res.destroyed) return disconnectedStats(false)
-          await pacer.pace(slice)
+          if (isResponseDisconnected(res)) return disconnectedStats(false)
+          if (!(await pacer.pace(slice, res))) return disconnectedStats(false)
         }
       }
-      const ok = emitChunk({
+      const ok = await emitChunk({
         responseId: plan.id,
         modelVersion: plan.model,
         candidates: [
@@ -562,15 +574,15 @@ export async function sendGeminiCompletion(
           },
         ],
       })
+      if (!ok) return disconnectedStats(false)
       emittedContentOrTool = true
-      const aborted = maybeAbort()
-      if (!ok || aborted) return disconnectedStats(aborted)
+      if (maybeAbort()) return disconnectedStats(true)
     }
   }
 
   // Ensure completely empty replies emit an initial content chunk before terminal abort/finish (P1-R2-2, P2-4b)
   if (!emittedContentOrTool) {
-    const okEmpty = emitChunk({
+    const okEmpty = await emitChunk({
       responseId: plan.id,
       modelVersion: plan.model,
       candidates: [
@@ -580,8 +592,8 @@ export async function sendGeminiCompletion(
         },
       ],
     })
-    emittedContentOrTool = true
     if (!okEmpty) return disconnectedStats(false)
+    emittedContentOrTool = true
     if (maybeAbort()) return disconnectedStats(true)
   }
 
@@ -594,7 +606,7 @@ export async function sendGeminiCompletion(
   const finalThoughtsTokens = Math.min(reasoningTokens, finalCompletionTokens)
   const finalCandidatesTokens = Math.max(0, finalCompletionTokens - finalThoughtsTokens)
 
-  const okFinal = emitChunk({
+  const okFinal = await emitChunk({
     responseId: plan.id,
     modelVersion: plan.model,
     candidates: [
@@ -611,12 +623,14 @@ export async function sendGeminiCompletion(
       totalTokenCount: plan.promptTokens + finalCandidatesTokens + finalThoughtsTokens,
     },
   })
-  if (!okFinal || res.writableEnded || res.destroyed) {
+  if (!okFinal || isResponseDisconnected(res)) {
     return disconnectedStats(false)
   }
 
   if (!useSse) {
-    res.write('\n]')
+    if (!(await writeWithBackpressure(res, '\n]', bp))) {
+      return disconnectedStats(false)
+    }
   }
   res.end()
 
@@ -626,6 +640,8 @@ export async function sendGeminiCompletion(
     streamSec: pacer.elapsedSec,
     aborted: false,
     clientDisconnected: false,
+    backpressureEvents: bp.events,
+    backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
   }
 }
 

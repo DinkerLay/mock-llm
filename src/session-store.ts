@@ -28,6 +28,13 @@ import {
 } from './protocols/index.js'
 import type { NativeTrace, SessionStoreConfig, TraceStep, TraceToolCall } from './types.js'
 import { createMulberry32, type TraceCatalog } from './traces/catalog.js'
+import {
+  appendSseIntegrityAnchor,
+  buildRollingGcStep,
+  buildStatefulProjectTurnTrace,
+  deriveSessionTag,
+  isolateExecutableStepToolCalls,
+} from './traces/executable-engine.js'
 
 const DEFAULT_MAX_SESSIONS = 10_000
 const DEFAULT_TTL_MS = 30 * 60_000
@@ -36,6 +43,7 @@ export const MAX_TOOL_ARGS_BYTES = 256 * 1024
 
 const TRACE_TAG_RE = /\[TRACE\|([^|\]]+)\|([a-zA-Z0-9._-]+)\]/
 const LEGACY_TAG_RE = /\[(?:MOCK|WORK|BENCH)\|([^|\]]+)\|([a-zA-Z0-9._-]+)(?:\|[^|\]]+)?(?:\|(\d+))?\]/
+const STRESS_TAG_RE = /\[STRESS\|(stateful-project|task-per-turn)\|([a-zA-Z0-9._-]+)\]/i
 
 // INV-4 & R2-P1-1: Strictly anchored to real `@deepseek-ai/dsh-tool-bash` & `@deepseek-ai/dsh-tool-jobs` output formats
 const BG_JOB_START_RE =
@@ -54,10 +62,10 @@ const MAIN_CONVERSATION_PURPOSES = new Set([
   'default',
 ])
 
-// P0-2, P1-6 & R2-P1-2: Upstream DSH system-injected `role: "user"` messages that must NOT be mistaken for
-// human follow-up prompts or break trailing tool-result inspection.
+// P0-2, P1-6, R2-P1-2 & INV-S5: Upstream DSH 0.3/0.4+ system-injected `role: "user"` messages that must NOT be
+// mistaken for human follow-up prompts or break trailing tool-result inspection.
 const SYSTEM_INJECTED_USER_RE =
-  /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing turn\b|This is an automatically generated checkpoint\b|<compacted-summary>|background job\s+(?:[a-zA-Z0-9._:-]+(?:\s+\([^\r\n]+\)\s+finished\b|\r?\n(?:\[notice truncated\]\r?\n)?Done;\s*job_output\.)|ended;\s*use job_list\b))/i
+  /^(?:<system-reminder>|<environment-context>|<workspace-context>|<turn-context>|<tool-reminder>|\[system\]|Current runtime context\.|Time sampled while preparing turn\b|This is an automatically generated checkpoint\b|The conversation was compacted\b|Session resumed\b|<compacted-summary>|background job\s+(?:[a-zA-Z0-9._:-]+(?:\s+\([^\r\n]+\)\s+finished\b|\r?\n(?:\[notice truncated\]\r?\n)?Done;\s*job_output\.)|ended;\s*use job_list\b))/i
 
 const CONTAINER_ROOT_PREFIX_RE =
   /^\/(?:app|workspace|tmp_workspace|testbed|repo|project|mnt\/[^/]+|home\/[a-zA-Z0-9._-]+\/(?:workspace|app|project)|root\/(?:workspace|app))(\/|$)/i
@@ -726,15 +734,67 @@ function validatePositiveFiniteBound(value: number | undefined, fallback: number
   return Math.floor(value)
 }
 
+export type StressMode = 'task-per-turn' | 'stateful-project'
+
+function extractStressTag(
+  messages: readonly CanonicalMessage[],
+): { readonly mode: StressMode; readonly runId: string } | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || m.role !== 'user') continue
+    const match = STRESS_TAG_RE.exec(m.content)
+    if (match) {
+      return {
+        mode: match[1]!.toLowerCase() === 'stateful-project' ? 'stateful-project' : 'task-per-turn',
+        runId: match[2]!.trim(),
+      }
+    }
+  }
+  return null
+}
+
+function extractStressModeHeader(headers: IncomingHttpHeaders): StressMode | null {
+  const raw = headers['x-mock-stress-mode']
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase()
+  if (val === 'stateful-project') return 'stateful-project'
+  if (val === 'task-per-turn') return 'task-per-turn'
+  return null
+}
+
+function extractSseIntegrityHeader(headers: IncomingHttpHeaders): boolean | null {
+  const raw = headers['x-mock-sse-integrity']
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase()
+  if (val === '1' || val === 'true' || val === 'yes') return true
+  if (val === '0' || val === 'false' || val === 'no') return false
+  return null
+}
+
+interface SessionStepSnapshot {
+  readonly stepCursor: number
+  readonly completed: boolean
+  readonly turnStepsEmitted: number
+  readonly pendingJobId: string | null
+  readonly jobWaitPollsForStep: number
+  readonly gcPendingForTurn: boolean
+}
+
 interface SessionState {
   readonly sessionKey: string
+  readonly sessionTag: string
   trace: NativeTrace
   readonly consumedTagKeys: Set<string>
   stepCursor: number
   completed: boolean
   chainCount: number
+  turnNumber: number
+  turnStepsEmitted: number
+  statefulProject: boolean
+  gcPendingForTurn: boolean
   pendingJobId: string | null
   jobWaitPollsForStep: number
+  mutationSeq: number
+  lastRollbackToken: number | null
+  lastSnapshot: SessionStepSnapshot | null
   lastActiveMs: number
 }
 
@@ -750,7 +810,9 @@ export type ResolvedReplayTurn =
       readonly sessionKey: string
       readonly trace: NativeTrace
       readonly stepIndex: number
+      readonly turnNumber: number
       readonly isJobWaitPoll: boolean
+      readonly rollbackToken?: number
       readonly reasoning: string
       readonly content: string
       readonly toolCalls: readonly CanonicalToolCall[]
@@ -762,6 +824,10 @@ export class SessionCursorStore {
   private readonly ttlMs: number
   private readonly maxJobWaitPolls: number
   private readonly normalizeContainerPaths: boolean
+  private readonly isolateExecutablePaths: boolean
+  private readonly rollingGcIntervalTurns: number
+  private readonly statefulProjectRatio: number
+  private readonly sseIntegrityMarker: boolean
   private readonly rng: () => number
   private readonly sessions = new Map<string, SessionState>()
 
@@ -770,6 +836,9 @@ export class SessionCursorStore {
   private sessionChainsTotal = 0
   private jobWaitPollsEmitted = 0
   private undeclaredToolsFiltered = 0
+  private stepRollbacksTotal = 0
+  private maxTurnDepthObserved = 0
+  private rollingGcStepsEmitted = 0
 
   constructor(
     private readonly catalog: TraceCatalog,
@@ -787,7 +856,23 @@ export class SessionCursorStore {
     if (typeof seedVal !== 'number' || !Number.isFinite(seedVal)) {
       throw new RangeError(`Invalid SessionStoreConfig.seed (${seedVal}): expected finite number`)
     }
+    const isStressExec = catalog.profile === 'stress-exec'
     this.normalizeContainerPaths = config.normalizeContainerPaths !== false
+    this.isolateExecutablePaths = config.isolateExecutablePaths !== false
+    this.rollingGcIntervalTurns = validatePositiveFiniteBound(
+      config.rollingGcIntervalTurns,
+      isStressExec ? 10 : 0,
+      0,
+      'rollingGcIntervalTurns',
+    )
+    const ratio = config.statefulProjectRatio ?? 0
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+      throw new RangeError(
+        `Invalid SessionStoreConfig.statefulProjectRatio (${ratio}): expected finite number in [0, 1]`,
+      )
+    }
+    this.statefulProjectRatio = ratio
+    this.sseIntegrityMarker = config.sseIntegrityMarker ?? isStressExec
     this.rng = createMulberry32(seedVal)
   }
 
@@ -804,6 +889,10 @@ export class SessionCursorStore {
     sessionChainsTotal: number
     jobWaitPollsEmitted: number
     undeclaredToolsFiltered: number
+    stepRollbacksTotal: number
+    maxTurnDepthObserved: number
+    rollingGcStepsEmitted: number
+    sseIntegrityMarker: boolean
   } {
     this.pruneExpired(Date.now(), 64)
     return {
@@ -815,7 +904,35 @@ export class SessionCursorStore {
       sessionChainsTotal: this.sessionChainsTotal,
       jobWaitPollsEmitted: this.jobWaitPollsEmitted,
       undeclaredToolsFiltered: this.undeclaredToolsFiltered,
+      stepRollbacksTotal: this.stepRollbacksTotal,
+      maxTurnDepthObserved: this.maxTurnDepthObserved,
+      rollingGcStepsEmitted: this.rollingGcStepsEmitted,
+      sseIntegrityMarker: this.sseIntegrityMarker,
     }
+  }
+
+  /**
+   * INV-S4: Atomically rolls back the cursor mutation produced by `resolveTurn` when an SSE stream
+   * aborts midstream or the client disconnects before terminal delivery. Guarded by `rollbackToken`
+   * so stale/out-of-order aborts never rewind a newer completed step.
+   */
+  rollbackStep(sessionKey: string, rollbackToken: number | undefined): boolean {
+    if (rollbackToken === undefined || sessionKey === 'stateless') return false
+    const state = this.sessions.get(sessionKey)
+    if (!state || state.lastRollbackToken !== rollbackToken || !state.lastSnapshot) {
+      return false
+    }
+    const snap = state.lastSnapshot
+    state.stepCursor = snap.stepCursor
+    state.completed = snap.completed
+    state.turnStepsEmitted = snap.turnStepsEmitted
+    state.pendingJobId = snap.pendingJobId
+    state.jobWaitPollsForStep = snap.jobWaitPollsForStep
+    state.gcPendingForTurn = snap.gcPendingForTurn
+    state.lastRollbackToken = null
+    state.lastSnapshot = null
+    this.stepRollbacksTotal++
+    return true
   }
 
   private pruneExpired(nowMs: number, budget: number): void {
@@ -875,6 +992,28 @@ export class SessionCursorStore {
     })
   }
 
+  private shouldScheduleRollingGc(state: SessionState): boolean {
+    if (this.rollingGcIntervalTurns <= 0) return false
+    if (state.statefulProject) return false
+    if (!this.isolateExecutablePaths) return false
+    if (state.trace.datasetId !== 'sandbox-executable') return false
+    return state.turnNumber >= this.rollingGcIntervalTurns && state.turnNumber % this.rollingGcIntervalTurns === 0
+  }
+
+  private capturePreStepSnapshot(state: SessionState): number {
+    state.mutationSeq++
+    state.lastRollbackToken = state.mutationSeq
+    state.lastSnapshot = {
+      stepCursor: state.stepCursor,
+      completed: state.completed,
+      turnStepsEmitted: state.turnStepsEmitted,
+      pendingJobId: state.pendingJobId,
+      jobWaitPollsForStep: state.jobWaitPollsForStep,
+      gcPendingForTurn: state.gcPendingForTurn,
+    }
+    return state.mutationSeq
+  }
+
   /**
    * Synchronously resolves and advances the replay state machine for one LLM call.
    */
@@ -882,11 +1021,22 @@ export class SessionCursorStore {
     const nowMs = Date.now()
     const explicitTag = extractExplicitTag(canonical.messages)
     const explicitTagKey = explicitTag ? `${explicitTag.traceId}|${explicitTag.runId}` : null
+    const stressTag = extractStressTag(canonical.messages)
+    const headerStressMode = extractStressModeHeader(headers)
+    const headerIntegrityOverride = extractSseIntegrityHeader(headers)
+    const attachIntegrity = headerIntegrityOverride ?? this.sseIntegrityMarker
     const headerSessionId = extractSessionIdHeader(headers)
 
-    // Stateless one-shot pure-chat request (no x-session-id, no [TRACE|...], no tools, no assistant/tool history)
+    // Stateless one-shot pure-chat request (no x-session-id, no [TRACE|...], no [STRESS|...], no tools, no assistant/tool history)
     const hasConversationLoop = canonical.messages.some((m) => m.role === 'assistant' || m.role === 'tool')
-    if (!headerSessionId && !explicitTag && canonical.tools.length === 0 && !hasConversationLoop) {
+    if (
+      !headerSessionId &&
+      !explicitTag &&
+      !stressTag &&
+      !headerStressMode &&
+      canonical.tools.length === 0 &&
+      !hasConversationLoop
+    ) {
       const seed = crypto
         .createHash('sha256')
         .update(canonical.messages.map((m) => m.content).join('|'))
@@ -894,14 +1044,16 @@ export class SessionCursorStore {
         .readUInt32BE(0)
       const trace = this.catalog.drawWeightedTrace(createMulberry32(seed))
       const finalText = pickLastTextContent(trace)
+      const content = attachIntegrity ? appendSseIntegrityAnchor(finalText.content, 1, 1) : finalText.content
       return {
         kind: 'turn',
         sessionKey: 'stateless',
         trace,
         stepIndex: trace.steps.length - 1,
+        turnNumber: 1,
         isJobWaitPoll: false,
         reasoning: finalText.reasoning,
-        content: finalText.content,
+        content,
         toolCalls: [],
       }
     }
@@ -910,12 +1062,23 @@ export class SessionCursorStore {
       ? `sid:${headerSessionId}`
       : explicitTag
         ? `tag:${explicitTag.runId}`
-        : computeStatelessSessionKey(canonical)
+        : stressTag
+          ? `stress:${stressTag.runId}`
+          : computeStatelessSessionKey(canonical)
 
+    const requestedStressMode: StressMode | null = headerStressMode ?? stressTag?.mode ?? null
     let state = this.getSession(sessionKey, nowMs)
 
     // Case 1: New session creation
     if (!state) {
+      const sessionTag = deriveSessionTag(sessionKey)
+      const useStatefulProject =
+        requestedStressMode === 'stateful-project' ||
+        (requestedStressMode === null &&
+          !explicitTag &&
+          this.statefulProjectRatio > 0 &&
+          this.rng() < this.statefulProjectRatio)
+
       let trace: NativeTrace
       if (explicitTag) {
         const matched = this.catalog.getTrace(explicitTag.traceId)
@@ -928,6 +1091,8 @@ export class SessionCursorStore {
           }
         }
         trace = matched
+      } else if (useStatefulProject) {
+        trace = buildStatefulProjectTurnTrace(sessionTag, 1)
       } else {
         trace = this.drawCompatibleTrace(canonical)
       }
@@ -943,18 +1108,34 @@ export class SessionCursorStore {
       if (explicitTagKey) consumedTagKeys.add(explicitTagKey)
       state = {
         sessionKey,
+        sessionTag,
         trace,
         consumedTagKeys,
         stepCursor: initialCursor,
         completed: false,
         chainCount: 0,
+        turnNumber: 1,
+        turnStepsEmitted: 0,
+        statefulProject: useStatefulProject,
+        gcPendingForTurn: false,
         pendingJobId: null,
         jobWaitPollsForStep: 0,
+        mutationSeq: 0,
+        lastRollbackToken: null,
+        lastSnapshot: null,
         lastActiveMs: nowMs,
       }
+      state.gcPendingForTurn = this.shouldScheduleRollingGc(state)
+      this.maxTurnDepthObserved = Math.max(this.maxTurnDepthObserved, state.turnNumber)
       this.sessionsCreated++
       this.putSession(state, nowMs)
     } else {
+      if (requestedStressMode === 'stateful-project') {
+        state.statefulProject = true
+      } else if (requestedStressMode === 'task-per-turn') {
+        state.statefulProject = false
+      }
+
       // Case 2 (P0-1 fixed): Existing session — ONLY switch on a NEVER-CONSUMED explicit tag!
       if (explicitTag && explicitTagKey && !state.consumedTagKeys.has(explicitTagKey)) {
         const nextTrace = this.catalog.getTrace(explicitTag.traceId)
@@ -973,27 +1154,42 @@ export class SessionCursorStore {
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
         state.chainCount++
+        state.turnNumber++
+        state.turnStepsEmitted = 0
+        state.gcPendingForTurn = this.shouldScheduleRollingGc(state)
+        this.maxTurnDepthObserved = Math.max(this.maxTurnDepthObserved, state.turnNumber)
         this.sessionChainsTotal++
       } else if (state.completed && isFreshUserFollowUp(canonical.messages)) {
         // Case 3 (INV-6, P0-2 & P1-6 fixed): Natural multi-turn user follow-up after previous trace finished
-        const nextTrace = this.drawCompatibleTrace(canonical, state.trace.id)
+        state.turnNumber++
+        state.turnStepsEmitted = 0
+        const nextTrace = state.statefulProject
+          ? buildStatefulProjectTurnTrace(state.sessionTag, state.turnNumber)
+          : this.drawCompatibleTrace(canonical, state.trace.id)
         state.trace = nextTrace
         state.stepCursor = 0
         state.completed = false
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
         state.chainCount++
+        state.gcPendingForTurn = this.shouldScheduleRollingGc(state)
+        this.maxTurnDepthObserved = Math.max(this.maxTurnDepthObserved, state.turnNumber)
         this.sessionChainsTotal++
       } else if (!headerSessionId && !explicitTag && !hasConversationLoop && state.completed) {
         // Stateless fingerprint caller starting a brand-new conversation with identical prompt
         state.stepCursor = 0
         state.completed = false
+        state.turnStepsEmitted = 0
         state.pendingJobId = null
         state.jobWaitPollsForStep = 0
+        state.gcPendingForTurn = false
       }
       // Note (INV-3): When `state.completed === false` and no new unconsumed explicit tag arrived,
       // even if `canonical.messages` shrank due to DSH context compaction, we NEVER rewind `state.stepCursor`!
     }
+
+    // Snapshot pre-step state AFTER turn transitions so midstream abort rollback replays the exact step.
+    const rollbackToken = this.capturePreStepSnapshot(state)
 
     // Case 4 (INV-4, P0-2 & P0-4 fixed): Real DSH background job wait state machine
     if (!state.completed) {
@@ -1010,13 +1206,16 @@ export class SessionCursorStore {
           if (jobToolCall) {
             state.pendingJobId = bgCheck.jobId
             state.jobWaitPollsForStep++
+            state.turnStepsEmitted++
             this.jobWaitPollsEmitted++
             return {
               kind: 'turn',
               sessionKey,
               trace: state.trace,
               stepIndex: state.stepCursor,
+              turnNumber: state.turnNumber,
               isJobWaitPoll: true,
+              rollbackToken,
               reasoning: `Background job ${bgCheck.jobId} still running; awaiting completion via job_output (poll ${state.jobWaitPollsForStep}/${this.maxJobWaitPolls}).`,
               content: '',
               toolCalls: [jobToolCall],
@@ -1032,13 +1231,44 @@ export class SessionCursorStore {
       }
     }
 
-    // Case 5 (INV-1 + INV-5 + P2-5): Advance cursor through recorded steps
-    const totalSteps = state.trace.steps.length
     const hashPrefix = crypto
       .createHash('sha1')
       .update(`${sessionKey}|c${state.chainCount}|${state.trace.id}`)
       .digest('hex')
       .slice(0, 10)
+
+    // Case 4B (INV-S2): Optional Rolling GC cleanup step at start of periodic isolated turns
+    if (!state.completed && state.gcPendingForTurn) {
+      state.gcPendingForTurn = false
+      const gcStep = buildRollingGcStep(state.sessionTag, state.turnNumber)
+      const gcCalls = adaptStepToolCalls({
+        step: gcStep,
+        declaredTools: canonical.tools,
+        callIdPrefix: `call_${hashPrefix}_gc_t${state.turnNumber}`,
+        normalizeContainerPaths: this.normalizeContainerPaths,
+      })
+      if (gcCalls.length > 0) {
+        state.turnStepsEmitted++
+        this.rollingGcStepsEmitted++
+        return {
+          kind: 'turn',
+          sessionKey,
+          trace: state.trace,
+          stepIndex: state.stepCursor,
+          turnNumber: state.turnNumber,
+          isJobWaitPoll: false,
+          rollbackToken,
+          reasoning: gcStep.reasoning,
+          content: gcStep.content,
+          toolCalls: gcCalls,
+        }
+      }
+    }
+
+    // Case 5 (INV-1 + INV-5 + INV-S2 + P2-5): Advance cursor through recorded steps
+    const totalSteps = state.trace.steps.length
+    const shouldIsolateThisTrace =
+      this.isolateExecutablePaths && state.trace.datasetId === 'sandbox-executable' && !state.statefulProject
 
     while (state.stepCursor < totalSteps) {
       const idx = state.stepCursor
@@ -1046,7 +1276,7 @@ export class SessionCursorStore {
       state.stepCursor = idx + 1
 
       const rawCount = step.toolCalls.length
-      const adaptedCalls = adaptStepToolCalls({
+      let adaptedCalls = adaptStepToolCalls({
         step,
         declaredTools: canonical.tools,
         callIdPrefix: `call_${hashPrefix}_s${idx}`,
@@ -1057,12 +1287,21 @@ export class SessionCursorStore {
       }
 
       if (adaptedCalls.length > 0) {
+        if (shouldIsolateThisTrace) {
+          adaptedCalls = isolateExecutableStepToolCalls(adaptedCalls, {
+            sessionTag: state.sessionTag,
+            turnNumber: state.turnNumber,
+          })
+        }
+        state.turnStepsEmitted++
         return {
           kind: 'turn',
           sessionKey,
           trace: state.trace,
           stepIndex: idx,
+          turnNumber: state.turnNumber,
           isJobWaitPoll: false,
+          rollbackToken,
           reasoning: step.reasoning,
           content: step.content,
           toolCalls: adaptedCalls,
@@ -1078,19 +1317,25 @@ export class SessionCursorStore {
 
       // Pure text stop step: P2-5 ONLY mark `state.completed = true` on the final step so multi-turn
       // recorded traces with intermediate text stops continue naturally on subsequent user turns!
-      const content =
+      const rawContent =
         step.content.trim().length > 0 ? step.content : pickLastTextContent(state.trace).content
       if (isLastStep) {
         state.completed = true
       }
+      state.turnStepsEmitted++
+      const finalContent = attachIntegrity
+        ? appendSseIntegrityAnchor(rawContent, state.turnNumber, Math.max(1, state.turnStepsEmitted))
+        : rawContent
       return {
         kind: 'turn',
         sessionKey,
         trace: state.trace,
         stepIndex: idx,
+        turnNumber: state.turnNumber,
         isJobWaitPoll: false,
+        rollbackToken,
         reasoning: step.reasoning,
-        content,
+        content: finalContent,
         toolCalls: [],
         promptTokensHint: step.usage?.promptTokens,
       }
@@ -1099,14 +1344,20 @@ export class SessionCursorStore {
     // Cursor already at or past trace end -> emit clean final stop
     state.completed = true
     const finalText = pickLastTextContent(state.trace)
+    state.turnStepsEmitted++
+    const finalContent = attachIntegrity
+      ? appendSseIntegrityAnchor(finalText.content, state.turnNumber, Math.max(1, state.turnStepsEmitted))
+      : finalText.content
     return {
       kind: 'turn',
       sessionKey,
       trace: state.trace,
       stepIndex: Math.max(0, totalSteps - 1),
+      turnNumber: state.turnNumber,
       isJobWaitPoll: false,
+      rollbackToken,
       reasoning: finalText.reasoning,
-      content: finalText.content,
+      content: finalContent,
       toolCalls: [],
     }
   }

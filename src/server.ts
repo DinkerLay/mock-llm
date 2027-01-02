@@ -23,7 +23,7 @@ import {
   parseCategoryList,
   parseDatasetList,
 } from './traces/registry.js'
-import { createMulberry32, TraceCatalog } from './traces/catalog.js'
+import { createMulberry32, MAX_CHAIN_TURNS, TraceCatalog } from './traces/catalog.js'
 import {
   detectAuxiliaryRequest,
   extractExplicitTag,
@@ -42,6 +42,7 @@ import {
   CHARS_PER_TOKEN,
   extractHeaderReasoningOverride,
   geminiCodec,
+  isResponseDisconnected,
   matchGeminiRoute,
   MAX_REASONING_TOKENS_CEILING,
   openAiChatCodec,
@@ -63,11 +64,18 @@ import {
   type ProtocolCodec,
   type ProtocolErrorShape,
   type ProtocolId,
+  type StreamDeliveryStats,
 } from './protocols/index.js'
 
 export { adaptToolCallArgs, resolveToolCallName }
 
-const MAX_REQUEST_BYTES = 32 * 1024 * 1024 // 32 MiB ceiling (supports 1M-token DSH long-context payloads)
+const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024 // 64 MiB ceiling (supports 500K-1M token DSH long-context payloads)
+const MIN_REQUEST_BYTES = 1024
+const MAX_REQUEST_BYTES_CEILING = 512 * 1024 * 1024
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000
+const DEFAULT_REQUEST_TIMEOUT_MS = 0
+const MAX_HTTP_TIMEOUT_MS = 2_147_483_647
+const MAX_KEEP_ALIVE_TIMEOUT_MS = MAX_HTTP_TIMEOUT_MS - 1_000
 
 class PayloadTooLargeError extends Error {
   constructor(limitBytes: number) {
@@ -75,7 +83,7 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_REQUEST_BYTES): Promise<T> {
+function readJsonBody<T>(req: IncomingMessage, maxBytes = DEFAULT_MAX_REQUEST_BYTES): Promise<T> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
@@ -225,8 +233,47 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   const rate503 = Math.max(0, Math.min(1, config.faults?.rate503 ?? 0))
   const rateMidstreamAbort = Math.max(0, Math.min(1, config.faults?.rateMidstreamAbort ?? 0))
 
+  if (
+    config.maxRequestBytes !== undefined &&
+    (typeof config.maxRequestBytes !== 'number' ||
+      !Number.isInteger(config.maxRequestBytes) ||
+      config.maxRequestBytes < MIN_REQUEST_BYTES ||
+      config.maxRequestBytes > MAX_REQUEST_BYTES_CEILING)
+  ) {
+    throw new RangeError(
+      `Invalid maxRequestBytes (${String(config.maxRequestBytes)}): expected integer in [${MIN_REQUEST_BYTES}, ${MAX_REQUEST_BYTES_CEILING}]`,
+    )
+  }
+  if (
+    config.keepAliveTimeoutMs !== undefined &&
+    (typeof config.keepAliveTimeoutMs !== 'number' ||
+      !Number.isInteger(config.keepAliveTimeoutMs) ||
+      config.keepAliveTimeoutMs < 1_000 ||
+      config.keepAliveTimeoutMs > MAX_KEEP_ALIVE_TIMEOUT_MS)
+  ) {
+    throw new RangeError(
+      `Invalid keepAliveTimeoutMs (${String(config.keepAliveTimeoutMs)}): expected integer in [1000, ${MAX_KEEP_ALIVE_TIMEOUT_MS}]`,
+    )
+  }
+  if (
+    config.requestTimeoutMs !== undefined &&
+    (typeof config.requestTimeoutMs !== 'number' ||
+      !Number.isInteger(config.requestTimeoutMs) ||
+      config.requestTimeoutMs < 0 ||
+      config.requestTimeoutMs > MAX_HTTP_TIMEOUT_MS)
+  ) {
+    throw new RangeError(
+      `Invalid requestTimeoutMs (${String(config.requestTimeoutMs)}): expected integer in [0, ${MAX_HTTP_TIMEOUT_MS}]`,
+    )
+  }
+
+  const maxRequestBytes = config.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES
+  const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+
   let requestsTotal = 0
   let auxiliaryRequestsBypassed = 0
+  let compactionBypassedTotal = 0
   const requestsByProtocol: Record<ProtocolId, number> = {
     'openai-chat': 0,
     'anthropic-messages': 0,
@@ -239,6 +286,8 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
   let injected429Count = 0
   let injected503Count = 0
   let injectedMidstreamAbortCount = 0
+  let sseBackpressureEvents = 0
+  let sseBackpressureWaitMs = 0
   let totalPromptTokens = 0
   let totalCompletionTokens = 0
   let totalPacedTokens = 0
@@ -250,16 +299,16 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
 
   const recordStreamCompletion = (
     promptTokens: number,
-    completionTokens: number,
-    pacedTokens: number,
-    streamSec: number,
+    stats: StreamDeliveryStats,
     paced: boolean,
   ) => {
     totalPromptTokens += promptTokens
-    totalCompletionTokens += completionTokens
-    if (paced && pacedTokens >= 10) {
-      totalPacedTokens += pacedTokens
-      totalStreamSec += streamSec
+    totalCompletionTokens += stats.completionTokens
+    sseBackpressureEvents += stats.backpressureEvents ?? 0
+    sseBackpressureWaitMs += stats.backpressureWaitMs ?? 0
+    if (paced && stats.pacedTokens >= 10) {
+      totalPacedTokens += stats.pacedTokens
+      totalStreamSec += stats.streamSec
       pacedStreamsCompleted++
     }
   }
@@ -306,6 +355,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     const auxKind = detectAuxiliaryRequest(req.headers, canonical)
     if (auxKind) {
       auxiliaryRequestsBypassed++
+      if (auxKind === 'compaction') compactionBypassedTotal++
       const auxContent =
         auxKind === 'title'
           ? 'DSH Trace Replay Session'
@@ -328,7 +378,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       }
       const stats = await codec.sendCompletion(res, plan)
       commitResponseChainIfApplicable(canonical, completionId, plan, stats)
-      recordStreamCompletion(plan.promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, false)
+      recordStreamCompletion(plan.promptTokens, stats, false)
       return
     }
 
@@ -396,9 +446,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
           commitResponseChainIfApplicable(canonical, completionId, plan, stats)
           recordStreamCompletion(
             plan.promptTokens,
-            stats.completionTokens,
-            stats.pacedTokens,
-            stats.streamSec,
+            stats,
             canonical.stream && !stats.aborted && !stats.clientDisconnected,
           )
         } finally {
@@ -464,9 +512,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         if (upstreamToolCalls?.length) toolCallsEmitted += upstreamToolCalls.length
         recordStreamCompletion(
           plan.promptTokens,
-          stats.completionTokens,
-          stats.pacedTokens,
-          stats.streamSec,
+          stats,
           canonical.stream && !stats.aborted && !stats.clientDisconnected,
         )
       } finally {
@@ -495,8 +541,27 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       baseReasoning: resolved.reasoning,
       policy: reasoningPolicy,
       contextHint: `${resolved.trace.id} step ${resolved.stepIndex + 1}/${resolved.trace.steps.length}`,
-      seedKey: `${resolved.sessionKey}|${resolved.trace.id}|s${resolved.stepIndex}|j${resolved.isJobWaitPoll ? 1 : 0}`,
+      seedKey: `${resolved.sessionKey}|${resolved.trace.id}|t${resolved.turnNumber}|s${resolved.stepIndex}|j${resolved.isJobWaitPoll ? 1 : 0}`,
     })
+
+    let deliveredCleanly = false
+    let rolledBack = false
+    const rollbackOnce = () => {
+      if (deliveredCleanly || rolledBack) return
+      rolledBack = true
+      // INV-S4: Roll back cursor synchronously so immediate client retry replays this exact step cleanly.
+      sessionStore.rollbackStep(resolved.sessionKey, resolved.rollbackToken)
+    }
+    if (isResponseDisconnected(res)) {
+      rollbackOnce()
+      return
+    }
+    const onPrematureClose = () => {
+      if (!deliveredCleanly && !res.writableEnded && !res.writableFinished) {
+        rollbackOnce()
+      }
+    }
+    res.once('close', onPrematureClose)
 
     activeStreams++
     peakActiveStreams = Math.max(peakActiveStreams, activeStreams)
@@ -522,15 +587,22 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       }
       const stats = await codec.sendCompletion(res, plan)
       if (stats.aborted) injectedMidstreamAbortCount++
+      if (stats.aborted || stats.clientDisconnected) {
+        rollbackOnce()
+      } else {
+        deliveredCleanly = true
+      }
       commitResponseChainIfApplicable(canonical, completionId, plan, stats)
       recordStreamCompletion(
         plan.promptTokens,
-        stats.completionTokens,
-        stats.pacedTokens,
-        stats.streamSec,
+        stats,
         canonical.stream && !stats.aborted && !stats.clientDisconnected,
       )
+    } catch (err) {
+      rollbackOnce()
+      throw err
     } finally {
+      res.off('close', onPrematureClose)
       activeStreams = Math.max(0, activeStreams - 1)
     }
   }
@@ -559,6 +631,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       model: config.modelId,
       supportedProtocols: [...ALL_PROTOCOLS],
       profile: catalog.profile,
+      sseIntegrityMarker: sessionStats.sseIntegrityMarker,
       loadedTracesTotal: catalog.traces.length,
       tracesByCategory,
       tracesByDepth,
@@ -572,10 +645,14 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         minTokens: defaultReasoningPolicy.minTokens,
         maxTokens: defaultReasoningPolicy.maxTokens,
       },
+      maxRequestBytes,
+      keepAliveTimeoutMs,
+      requestTimeoutMs,
       actualAvgTokPerSec: avgTokPerSec,
       pacedStreamsCompleted,
       requestsTotal,
       auxiliaryRequestsBypassed,
+      compactionBypassedTotal,
       requestsByProtocol: { ...requestsByProtocol },
       activeStreams,
       peakActiveStreams,
@@ -586,6 +663,11 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       sessionChainsTotal: sessionStats.sessionChainsTotal,
       jobWaitPollsEmitted: sessionStats.jobWaitPollsEmitted,
       undeclaredToolsFiltered: sessionStats.undeclaredToolsFiltered,
+      stepRollbacksTotal: sessionStats.stepRollbacksTotal,
+      maxTurnDepthObserved: sessionStats.maxTurnDepthObserved,
+      rollingGcStepsEmitted: sessionStats.rollingGcStepsEmitted,
+      sseBackpressureEvents,
+      sseBackpressureWaitMs: Math.round(sseBackpressureWaitMs),
       responsesChainCacheSize: responseHistory.size,
       totalPromptTokens,
       totalCompletionTokens,
@@ -608,7 +690,11 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
     }
   }
 
-  const serverTiming = { tokPerSec: config.tokPerSec, ttftMs: config.ttftMs }
+  const serverTiming = {
+    tokPerSec: config.tokPerSec,
+    ttftMs: config.ttftMs,
+    ...(config.reasoning ? { reasoning: config.reasoning } : {}),
+  }
 
   const handleTracesList = (url: URL, res: ServerResponse) => {
     const dsParam = url.searchParams.get('dataset')
@@ -692,7 +778,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       chainTurns?: unknown
       multiTurnRatio?: unknown
       userTag?: string
-    }>(req)
+    }>(req, maxRequestBytes)
 
     let count = 10
     if (body.count !== undefined) {
@@ -721,9 +807,9 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         typeof body.chainTurns !== 'number' ||
         !Number.isInteger(body.chainTurns) ||
         body.chainTurns < 1 ||
-        body.chainTurns > 10
+        body.chainTurns > MAX_CHAIN_TURNS
       ) {
-        throw new Error(`Invalid "chainTurns": ${JSON.stringify(body.chainTurns)} (expected integer in 1..10)`)
+        throw new Error(`Invalid "chainTurns": ${JSON.stringify(body.chainTurns)} (expected integer in 1..${MAX_CHAIN_TURNS})`)
       }
       chainTurns = body.chainTurns
     }
@@ -833,6 +919,24 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
             '# HELP mock_llm_job_wait_polls_total Total native DSH background job_output wait polls emitted',
             '# TYPE mock_llm_job_wait_polls_total counter',
             `mock_llm_job_wait_polls_total ${h.jobWaitPollsEmitted}`,
+            '# HELP mock_llm_step_rollbacks_total Total midstream-abort cursor rollbacks performed',
+            '# TYPE mock_llm_step_rollbacks_total counter',
+            `mock_llm_step_rollbacks_total ${h.stepRollbacksTotal}`,
+            '# HELP mock_llm_compaction_bypassed_total Total DSH compaction requests bypassed without cursor mutation',
+            '# TYPE mock_llm_compaction_bypassed_total counter',
+            `mock_llm_compaction_bypassed_total ${h.compactionBypassedTotal}`,
+            '# HELP mock_llm_rolling_gc_steps_total Total rolling workspace GC steps emitted',
+            '# TYPE mock_llm_rolling_gc_steps_total counter',
+            `mock_llm_rolling_gc_steps_total ${h.rollingGcStepsEmitted}`,
+            '# HELP mock_llm_max_turn_depth Maximum consecutive turn depth observed for any session',
+            '# TYPE mock_llm_max_turn_depth gauge',
+            `mock_llm_max_turn_depth ${h.maxTurnDepthObserved}`,
+            '# HELP mock_llm_sse_backpressure_events_total Total SSE socket drain backpressure pauses',
+            '# TYPE mock_llm_sse_backpressure_events_total counter',
+            `mock_llm_sse_backpressure_events_total ${h.sseBackpressureEvents}`,
+            '# HELP mock_llm_sse_backpressure_wait_ms_total Cumulative milliseconds spent waiting on SSE drain',
+            '# TYPE mock_llm_sse_backpressure_wait_ms_total counter',
+            `mock_llm_sse_backpressure_wait_ms_total ${h.sseBackpressureWaitMs}`,
             '# HELP mock_llm_actual_tok_per_sec Observed per-stream completion speed',
             '# TYPE mock_llm_actual_tok_per_sec gauge',
             `mock_llm_actual_tok_per_sec ${h.actualAvgTokPerSec}`,
@@ -948,7 +1052,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         // 7A. Protocol 1: OpenAI / DeepSeek Chat Completions
         if ((pathname === '/v1/chat/completions' || pathname === '/chat/completions') && method === 'POST') {
           activeCodec = openAiChatCodec
-          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const rawBody = await readJsonBody<Record<string, unknown>>(req, maxRequestBytes)
           const canonical = parseOpenAiChatRequest(rawBody, config.modelId)
           await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
@@ -957,7 +1061,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         // 7B. Protocol 2: Anthropic / Claude Messages API (+ count_tokens)
         if ((pathname === '/v1/messages/count_tokens' || pathname === '/messages/count_tokens') && method === 'POST') {
           activeCodec = anthropicMessagesCodec
-          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const rawBody = await readJsonBody<Record<string, unknown>>(req, maxRequestBytes)
           const canonical = parseAnthropicRequest(rawBody, config.modelId)
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify({ input_tokens: estimateCanonicalPromptTokens(canonical) }))
@@ -965,7 +1069,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         }
         if ((pathname === '/v1/messages' || pathname === '/messages') && method === 'POST') {
           activeCodec = anthropicMessagesCodec
-          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const rawBody = await readJsonBody<Record<string, unknown>>(req, maxRequestBytes)
           const canonical = parseAnthropicRequest(rawBody, config.modelId)
           await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
@@ -974,7 +1078,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
         // 7C. Protocol 3: OpenAI Responses API
         if ((pathname === '/v1/responses' || pathname === '/responses') && method === 'POST') {
           activeCodec = openAiResponsesCodec
-          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const rawBody = await readJsonBody<Record<string, unknown>>(req, maxRequestBytes)
           const canonical = parseOpenAiResponsesRequest(rawBody, config.modelId, responseHistory)
           await handleCanonicalInference(req, res, canonical, getCodec(canonical.protocol))
           return
@@ -998,7 +1102,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
             return
           }
           if (geminiMatch.kind === 'countTokens') {
-            const rawBody = await readJsonBody<Record<string, unknown>>(req)
+            const rawBody = await readJsonBody<Record<string, unknown>>(req, maxRequestBytes)
             const canonical = parseGeminiRequest({
               rawBody,
               model: geminiMatch.model,
@@ -1010,7 +1114,7 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
             res.end(JSON.stringify({ totalTokens: estimateCanonicalPromptTokens(canonical) }))
             return
           }
-          const rawBody = await readJsonBody<Record<string, unknown>>(req)
+          const rawBody = await readJsonBody<Record<string, unknown>>(req, maxRequestBytes)
           const canonical = parseGeminiRequest({
             rawBody,
             model: geminiMatch.model,
@@ -1075,6 +1179,11 @@ export async function startMockLlmServer(config: MockLlmServerConfig): Promise<R
       }
     })()
   })
+
+  // INV-S4: Hardened HTTP server timeouts for long-horizon 100-200 turn SSE sessions.
+  server.keepAliveTimeout = keepAliveTimeoutMs
+  server.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, 66_000)
+  server.requestTimeout = requestTimeoutMs
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

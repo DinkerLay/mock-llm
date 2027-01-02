@@ -119,6 +119,12 @@ Serve Options:
   --session-ttl-ms=1800000       Idle session cursor TTL in ms (env: MOCK_LLM_SESSION_TTL_MS)
   --max-job-wait-polls=8         Max consecutive job_output wait polls per step (env: MOCK_LLM_MAX_JOB_WAIT_POLLS)
   --no-normalize-paths           Disable container-absolute (/app/, /workspace/) path normalization
+  --no-isolate-paths             Disable dynamic per-session/per-turn path isolation on executable traces
+  --rolling-gc-turns=N           Emit Rolling GC bash cleanup every N turns (0=off; default 10 on stress-exec)
+  --stateful-project-ratio=0.0   Fraction [0..1] of stress-exec sessions using incremental stateful-project mode
+  --sse-integrity-marker         Append [SSE_OK|t=...|s=...|h=...] integrity anchor on terminal stop turns (env: MOCK_LLM_SSE_INTEGRITY_MARKER)
+  --no-sse-integrity-marker      Disable SSE integrity anchor (even on stress-exec profile)
+  --max-request-bytes=67108864   Max JSON request payload bytes (env: MOCK_LLM_MAX_REQUEST_BYTES)
   --cassette=./cassettes/a.jsonl Enable offline Record & Replay cassette store
   --record-upstream=URL          Proxy & record unmatched requests to upstream OpenAI/DeepSeek API
   --record-api-key-env=ENV_VAR   Env var holding upstream Bearer token for recording
@@ -301,12 +307,72 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       : undefined
   const effectiveReasoning = resolveReasoningPolicy(reasoningConfig)
 
+  const rawRollingGc = flagStr(flags, 'rolling-gc-turns', 'MOCK_LLM_ROLLING_GC_TURNS')
+  const rollingGcIntervalTurns =
+    rawRollingGc !== undefined
+      ? parseNumberFlag(flags, 'rolling-gc-turns', 'MOCK_LLM_ROLLING_GC_TURNS', 10, {
+          min: 0,
+          max: 500,
+          integer: true,
+        })
+      : undefined
+  const rawStatefulRatio = flagStr(flags, 'stateful-project-ratio', 'MOCK_LLM_STATEFUL_PROJECT_RATIO')
+  const statefulProjectRatio =
+    rawStatefulRatio !== undefined
+      ? parseNumberFlag(flags, 'stateful-project-ratio', 'MOCK_LLM_STATEFUL_PROJECT_RATIO', 0, {
+          min: 0,
+          max: 1,
+        })
+      : undefined
+  const maxRequestBytes = parseNumberFlag(
+    flags,
+    'max-request-bytes',
+    'MOCK_LLM_MAX_REQUEST_BYTES',
+    64 * 1024 * 1024,
+    {
+      min: 1024,
+      max: 512 * 1024 * 1024,
+      integer: true,
+    },
+  )
+  let sseIntegrityMarker: boolean | undefined
+  if (flags['no-sse-integrity-marker']) {
+    sseIntegrityMarker = false
+  } else if (flags['sse-integrity-marker'] !== undefined) {
+    const rawFlag = flags['sse-integrity-marker']
+    if (typeof rawFlag === 'boolean') {
+      sseIntegrityMarker = rawFlag
+    } else {
+      const normalized = rawFlag.trim().toLowerCase()
+      if (normalized === '1' || normalized === 'true' || normalized === 'yes') sseIntegrityMarker = true
+      else if (normalized === '0' || normalized === 'false' || normalized === 'no') sseIntegrityMarker = false
+      else {
+        throw new Error(
+          `Invalid "--sse-integrity-marker=${rawFlag}": expected boolean (true|false|1|0)`,
+        )
+      }
+    }
+  } else if (
+    process.env.MOCK_LLM_SSE_INTEGRITY_MARKER !== undefined &&
+    process.env.MOCK_LLM_SSE_INTEGRITY_MARKER.trim() !== ''
+  ) {
+    const rawEnv = process.env.MOCK_LLM_SSE_INTEGRITY_MARKER.trim().toLowerCase()
+    if (rawEnv === '1' || rawEnv === 'true' || rawEnv === 'yes') sseIntegrityMarker = true
+    else if (rawEnv === '0' || rawEnv === 'false' || rawEnv === 'no') sseIntegrityMarker = false
+    else {
+      throw new Error(
+        `Invalid MOCK_LLM_SSE_INTEGRITY_MARKER="${process.env.MOCK_LLM_SSE_INTEGRITY_MARKER}": expected boolean (true|false|1|0)`,
+      )
+    }
+  }
+
   const inst = await startMockLlmServer({
     host,
     port,
     modelId,
     ttftMs,
     tokPerSec,
+    maxRequestBytes,
     ...(reasoningConfig ? { reasoning: reasoningConfig } : {}),
     selection: {
       profile,
@@ -321,6 +387,10 @@ async function cmdServe(argv: readonly string[]): Promise<void> {
       ttlMs,
       maxJobWaitPolls,
       ...(flags['no-normalize-paths'] ? { normalizeContainerPaths: false } : {}),
+      ...(flags['no-isolate-paths'] ? { isolateExecutablePaths: false } : {}),
+      ...(rollingGcIntervalTurns !== undefined ? { rollingGcIntervalTurns } : {}),
+      ...(statefulProjectRatio !== undefined ? { statefulProjectRatio } : {}),
+      ...(sseIntegrityMarker !== undefined ? { sseIntegrityMarker } : {}),
     },
     faults:
       rate429 > 0 || rate503 > 0 || rateMidstreamAbort > 0

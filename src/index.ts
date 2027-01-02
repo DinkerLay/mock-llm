@@ -1,6 +1,7 @@
 export * from './types.js'
 export * from './traces/registry.js'
 export * from './traces/builtin-starter.js'
+export * from './traces/executable-engine.js'
 export * from './traces/catalog.js'
 export * from './session-store.js'
 export * from './cassette.js'

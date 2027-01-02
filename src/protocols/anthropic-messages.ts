@@ -13,13 +13,15 @@
 import crypto from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import {
+  createBackpressureTracker,
   estimateCompletionTokens,
+  isResponseDisconnected,
   MonotonicTokenPacer,
   safeParseJsonObject,
-  sleep,
+  sleepOrClose,
   splitIntoChunks,
   UNPACED_CHUNK_CHARS,
-  writeNamedSse,
+  writeNamedSseAsync,
   writeSseHeaders,
 } from './pacer.js'
 import { MAX_REASONING_TOKENS_CEILING, validateReasoningEffort } from './reasoning.js'
@@ -66,7 +68,7 @@ interface AnthropicRequestBody {
 
 export function sendAnthropicError(res: ServerResponse, err: ProtocolErrorShape): void {
   if (res.headersSent) {
-    if (!res.writableEnded) res.end()
+    if (!res.writableEnded && !res.destroyed) res.destroy()
     return
   }
   const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' }
@@ -283,8 +285,13 @@ export async function sendAnthropicCompletion(
   const { completionTokens } = estimateCompletionTokens(plan)
   const thinkingSig = `mock_sig_${crypto.createHash('sha256').update(plan.id).digest('hex').slice(0, 24)}`
 
-  if (plan.ttftMs > 0) await sleep(plan.ttftMs)
-  if (res.writableEnded || res.destroyed) {
+  if (plan.ttftMs > 0) {
+    const alive = await sleepOrClose(plan.ttftMs, res)
+    if (!alive) {
+      return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
+    }
+  }
+  if (isResponseDisconnected(res)) {
     return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
   }
 
@@ -336,11 +343,12 @@ export async function sendAnthropicCompletion(
   writeSseHeaders(res)
 
   const pacer = new MonotonicTokenPacer(plan.tokPerSec)
+  const bp = createBackpressureTracker()
   let framesEmitted = 0
   let blockIdx = 0
 
-  const emit = (eventName: string, payload: Record<string, unknown>): boolean => {
-    const ok = writeNamedSse(res, eventName, payload)
+  const emit = async (eventName: string, payload: Record<string, unknown>): Promise<boolean> => {
+    const ok = await writeNamedSseAsync(res, eventName, payload, bp)
     if (ok) framesEmitted++
     return ok
   }
@@ -361,12 +369,14 @@ export async function sendAnthropicCompletion(
       streamSec: pacer.elapsedSec,
       aborted,
       clientDisconnected: !aborted,
+      backpressureEvents: bp.events,
+      backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
     }
   }
 
   // 1. `message_start` + `ping`
   if (
-    !emit('message_start', {
+    !(await emit('message_start', {
       type: 'message_start',
       message: {
         id: plan.id,
@@ -381,11 +391,11 @@ export async function sendAnthropicCompletion(
           output_tokens: 1,
         },
       },
-    })
+    }))
   ) {
     return disconnectedStats(false)
   }
-  if (!emit('ping', { type: 'ping' })) {
+  if (!(await emit('ping', { type: 'ping' }))) {
     return disconnectedStats(false)
   }
   if (maybeAbort()) return disconnectedStats(true)
@@ -394,31 +404,31 @@ export async function sendAnthropicCompletion(
   if (hasReasoning) {
     const idx = blockIdx++
     if (
-      !emit('content_block_start', {
+      !(await emit('content_block_start', {
         type: 'content_block_start',
         index: idx,
         content_block: { type: 'thinking', thinking: '', signature: '' },
-      })
+      }))
     ) {
       return disconnectedStats(false)
     }
     for (const chunk of splitIntoChunks(plan.reasoning)) {
-      const ok = emit('content_block_delta', {
+      const ok = await emit('content_block_delta', {
         type: 'content_block_delta',
         index: idx,
         delta: { type: 'thinking_delta', thinking: chunk },
       })
-      const aborted = maybeAbort()
-      if (!ok || aborted) return disconnectedStats(aborted)
-      await pacer.pace(chunk)
+      if (!ok) return disconnectedStats(false)
+      if (maybeAbort()) return disconnectedStats(true)
+      if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
     }
     if (
-      !emit('content_block_delta', {
+      !(await emit('content_block_delta', {
         type: 'content_block_delta',
         index: idx,
         delta: { type: 'signature_delta', signature: thinkingSig },
-      }) ||
-      !emit('content_block_stop', { type: 'content_block_stop', index: idx })
+      })) ||
+      !(await emit('content_block_stop', { type: 'content_block_stop', index: idx }))
     ) {
       return disconnectedStats(false)
     }
@@ -428,25 +438,25 @@ export async function sendAnthropicCompletion(
   if (hasContent) {
     const idx = blockIdx++
     if (
-      !emit('content_block_start', {
+      !(await emit('content_block_start', {
         type: 'content_block_start',
         index: idx,
         content_block: { type: 'text', text: '' },
-      })
+      }))
     ) {
       return disconnectedStats(false)
     }
     for (const chunk of splitIntoChunks(plan.content)) {
-      const ok = emit('content_block_delta', {
+      const ok = await emit('content_block_delta', {
         type: 'content_block_delta',
         index: idx,
         delta: { type: 'text_delta', text: chunk },
       })
-      const aborted = maybeAbort()
-      if (!ok || aborted) return disconnectedStats(aborted)
-      await pacer.pace(chunk)
+      if (!ok) return disconnectedStats(false)
+      if (maybeAbort()) return disconnectedStats(true)
+      if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
     }
-    if (!emit('content_block_stop', { type: 'content_block_stop', index: idx })) {
+    if (!(await emit('content_block_stop', { type: 'content_block_stop', index: idx }))) {
       return disconnectedStats(false)
     }
   }
@@ -456,7 +466,7 @@ export async function sendAnthropicCompletion(
     for (const tc of plan.toolCalls!) {
       const idx = blockIdx++
       if (
-        !emit('content_block_start', {
+        !(await emit('content_block_start', {
           type: 'content_block_start',
           index: idx,
           content_block: {
@@ -465,26 +475,26 @@ export async function sendAnthropicCompletion(
             name: tc.name,
             input: {},
           },
-        })
+        }))
       ) {
         return disconnectedStats(false)
       }
-      if (plan.paceArgs) await pacer.pace(tc.name)
+      if (plan.paceArgs && !(await pacer.pace(tc.name, res))) return disconnectedStats(false)
 
       const argChunks = plan.paceArgs
         ? splitIntoChunks(tc.arguments)
         : splitIntoChunks(tc.arguments, UNPACED_CHUNK_CHARS)
       for (const argChunk of argChunks) {
-        const ok = emit('content_block_delta', {
+        const ok = await emit('content_block_delta', {
           type: 'content_block_delta',
           index: idx,
           delta: { type: 'input_json_delta', partial_json: argChunk },
         })
-        const aborted = maybeAbort()
-        if (!ok || aborted) return disconnectedStats(aborted)
-        if (plan.paceArgs) await pacer.pace(argChunk)
+        if (!ok) return disconnectedStats(false)
+        if (maybeAbort()) return disconnectedStats(true)
+        if (plan.paceArgs && !(await pacer.pace(argChunk, res))) return disconnectedStats(false)
       }
-      if (!emit('content_block_stop', { type: 'content_block_stop', index: idx })) {
+      if (!(await emit('content_block_stop', { type: 'content_block_stop', index: idx }))) {
         return disconnectedStats(false)
       }
     }
@@ -497,7 +507,7 @@ export async function sendAnthropicCompletion(
   const pacedTokens = Math.max(1, Math.round(pacer.tokensEmitted))
   const finalCompletionTokens = Math.max(completionTokens, pacedTokens)
   if (
-    !emit('message_delta', {
+    !(await emit('message_delta', {
       type: 'message_delta',
       delta: {
         stop_reason: stopReason,
@@ -506,13 +516,13 @@ export async function sendAnthropicCompletion(
       usage: {
         output_tokens: finalCompletionTokens,
       },
-    }) ||
-    !emit('message_stop', { type: 'message_stop' })
+    })) ||
+    !(await emit('message_stop', { type: 'message_stop' }))
   ) {
     return disconnectedStats(false)
   }
 
-  if (res.writableEnded || res.destroyed) {
+  if (isResponseDisconnected(res)) {
     return disconnectedStats(false)
   }
   res.end()
@@ -523,6 +533,8 @@ export async function sendAnthropicCompletion(
     streamSec: pacer.elapsedSec,
     aborted: false,
     clientDisconnected: false,
+    backpressureEvents: bp.events,
+    backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
   }
 }
 

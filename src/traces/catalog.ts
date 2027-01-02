@@ -33,7 +33,9 @@ import {
   type TraceToolCall,
 } from '../types.js'
 import { CHARS_PER_TOKEN } from '../protocols/pacer.js'
+import { resolveReasoningPolicy } from '../protocols/reasoning.js'
 import { buildBuiltinStarterTraces } from './builtin-starter.js'
+import { buildBuiltinExecutableTraces } from './executable-engine.js'
 import {
   DEFAULT_CATEGORY_WEIGHTS,
   MIT_TIER_DATASET_IDS,
@@ -244,7 +246,7 @@ function resolveEnabledDatasets(
   if (profile === 'starter') {
     return new Set<TraceDatasetId>(['builtin-starter'])
   }
-  if (profile === 'executable') {
+  if (profile === 'executable' || profile === 'stress-exec') {
     return new Set<TraceDatasetId>(['sandbox-executable'])
   }
   const allowedCats = resolveProfileCategories(profile, explicitCategories)
@@ -289,7 +291,8 @@ function resolveEnabledCategories(
 interface StaticTraceMetrics {
   readonly stepCount: number
   readonly toolCallCount: number
-  readonly totalChars: number
+  readonly reasoningChars: number
+  readonly nonReasoningChars: number
   readonly estToolSec: number
 }
 
@@ -299,13 +302,15 @@ function getStaticTraceMetrics(tr: NativeTrace): StaticTraceMetrics {
   const cached = staticTraceMetricsCache.get(tr)
   if (cached) return cached
   let toolCallCount = 0
-  let totalChars = 0
+  let reasoningChars = 0
+  let nonReasoningChars = 0
   let estToolSec = 0
   for (const st of tr.steps) {
-    totalChars += st.reasoning.length + st.content.length
+    reasoningChars += st.reasoning.length
+    nonReasoningChars += st.content.length
     for (const tc of st.toolCalls) {
       toolCallCount += 1
-      totalChars += tc.name.length + tc.arguments.length
+      nonReasoningChars += tc.name.length + tc.arguments.length
       if (tc.name === 'bash') estToolSec += 0.5
       else if (tc.name === 'job_output') estToolSec += 1.0
       else estToolSec += 0.08
@@ -314,7 +319,8 @@ function getStaticTraceMetrics(tr: NativeTrace): StaticTraceMetrics {
   const metrics: StaticTraceMetrics = {
     stepCount: tr.steps.length,
     toolCallCount,
-    totalChars,
+    reasoningChars,
+    nonReasoningChars,
     estToolSec,
   }
   staticTraceMetricsCache.set(tr, metrics)
@@ -337,15 +343,25 @@ function resolveTimingParams(timing?: TraceTimingParams): { tokPerSec: number; t
 
 /**
  * Estimates single-session baseline duration for a native DSH trace at the given
- * `(tokPerSec, ttftMs)` pacing parameters using the exact `MonotonicTokenPacer` math:
+ * `(tokPerSec, ttftMs, reasoning)` pacing parameters using the exact `MonotonicTokenPacer` math:
  *  - `estimatedPureLlmSec`: absolute physical floor assuming 0s tool execution overhead
  *  - `estimatedIdleSec`: realistic idle E2E baseline (+0.15s/step framework round-trip + per-tool idle execution)
  */
 export function estimateTraceDuration(tr: NativeTrace, timing?: TraceTimingParams): TraceDurationEstimate {
   const { tokPerSec, ttftMs } = resolveTimingParams(timing)
   const m = getStaticTraceMetrics(tr)
-  const estimatedOutputTokens = Math.max(1, Math.round(m.totalChars / CHARS_PER_TOKEN))
-  const pureLlmSec = m.stepCount * (ttftMs / 1000) + (tokPerSec > 0 ? m.totalChars / CHARS_PER_TOKEN / tokPerSec : 0)
+  const reasoningPolicy = resolveReasoningPolicy(timing?.reasoning)
+  let effectiveReasoningChars = m.reasoningChars
+  if (reasoningPolicy.mode === 'none') {
+    effectiveReasoningChars = 0
+  } else if (reasoningPolicy.mode === 'range') {
+    const avgReasoningTokensPerStep = (reasoningPolicy.minTokens + reasoningPolicy.maxTokens) / 2
+    effectiveReasoningChars = m.stepCount * avgReasoningTokensPerStep * CHARS_PER_TOKEN
+  }
+  const effectiveTotalChars = m.nonReasoningChars + effectiveReasoningChars
+  const estimatedOutputTokens = Math.max(1, Math.round(effectiveTotalChars / CHARS_PER_TOKEN))
+  const pureLlmSec =
+    m.stepCount * (ttftMs / 1000) + (tokPerSec > 0 ? effectiveTotalChars / CHARS_PER_TOKEN / tokPerSec : 0)
   const idleSec = pureLlmSec + m.stepCount * 0.15 + m.estToolSec
   return {
     stepCount: m.stepCount,
@@ -377,6 +393,7 @@ function computePercentiles(values: readonly number[]): DurationPercentiles {
 }
 
 const DURATION_THRESHOLDS_SEC = [60, 180, 300, 480, 660, 900, 1200, 1800, 2400] as const
+export const MAX_CHAIN_TURNS = 500
 
 export class TraceCatalog {
   readonly profile: ProfileId
@@ -433,11 +450,25 @@ export class TraceCatalog {
         ? resolveContainedCatalogFile(this.catalogDir, summary.dataFile)
         : path.join(this.catalogDir, `${meta.id}.jsonl.gz`)
       const fileExists = fs.existsSync(dataPath)
-      datasetAvailable.set(meta.id, fileExists && (summary ? summary.ingestedCount > 0 : true))
+      const isBuiltinExecutable = meta.id === 'sandbox-executable'
+      datasetAvailable.set(
+        meta.id,
+        isBuiltinExecutable ? true : fileExists && (summary ? summary.ingestedCount > 0 : true),
+      )
 
-      if (!enabledDatasets.has(meta.id) || !meta.categories.some((c) => enabledCategories.has(c)) || !fileExists) {
+      if (!enabledDatasets.has(meta.id) || !meta.categories.some((c) => enabledCategories.has(c))) {
         continue
       }
+
+      if (isBuiltinExecutable && (this.profile === 'stress-exec' || !fileExists)) {
+        for (const tr of buildBuiltinExecutableTraces()) {
+          if (!enabledCategories.has(tr.category)) continue
+          recordLoaded(tr)
+        }
+        continue
+      }
+
+      if (!fileExists) continue
       const loaded = readTraceJsonlFile(dataPath)
       for (const tr of loaded) {
         if (!enabledCategories.has(tr.category)) continue
@@ -662,7 +693,10 @@ export class TraceCatalog {
 
   getDurationSummary(timing?: TraceTimingParams): CatalogDurationSummary {
     const { tokPerSec, ttftMs } = resolveTimingParams(timing)
-    const estimates = this.traces.map((tr) => ({ tr, est: estimateTraceDuration(tr, { tokPerSec, ttftMs }) }))
+    const estimates = this.traces.map((tr) => ({
+      tr,
+      est: estimateTraceDuration(tr, { tokPerSec, ttftMs, reasoning: timing?.reasoning }),
+    }))
 
     const stepsArr = estimates.map((e) => e.est.stepCount)
     const toolsArr = estimates.map((e) => e.est.toolCallCount)
@@ -780,9 +814,9 @@ export class TraceCatalog {
 
   /**
    * Deterministic traffic-mix sampler for external load drivers.
-   * Supports `chainTurns` (1..10) to compose realistic multi-turn user sessions from real DSH traces,
-   * optional `minEstimatedIdleSec` / `maxEstimatedIdleSec` duration pool filters, and returns exact
-   * per-turn / per-plan baseline duration estimates for adaptive timeout scheduling.
+   * Supports `chainTurns` (1..500) to compose realistic multi-turn and long-horizon user sessions
+   * from real DSH traces, optional `minEstimatedIdleSec` / `maxEstimatedIdleSec` duration pool
+   * filters, and returns exact per-turn / per-plan baseline duration estimates for adaptive timeout scheduling.
    */
   samplePlans(params: {
     count: number
@@ -801,7 +835,7 @@ export class TraceCatalog {
     const rng = createMulberry32(params.seed ?? 20261231)
     const mode = params.mode ?? 'weighted'
     const count = Math.max(1, Math.min(10_000, params.count))
-    const maxChainTurns = Math.max(1, Math.min(10, Math.floor(params.chainTurns ?? 1)))
+    const maxChainTurns = Math.max(1, Math.min(MAX_CHAIN_TURNS, Math.floor(params.chainTurns ?? 1)))
     const multiTurnRatio =
       params.multiTurnRatio !== undefined ? Math.max(0, Math.min(1, params.multiTurnRatio)) : undefined
     const userTag = params.userTag ?? 'bench'

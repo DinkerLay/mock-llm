@@ -152,12 +152,155 @@ def run_trace(
     }
 
 
+PATH_OR_COMMAND_ARG_KEYS = {
+    "path",
+    "file_path",
+    "filePath",
+    "target_path",
+    "old_path",
+    "new_path",
+    "directory",
+    "cwd",
+    "workdir",
+    "pattern",
+    "command",
+    "cmd",
+}
+
+
+def isolate_text(text: str, sid_tag: str, turn_num: int, content_only: bool = False) -> str:
+    turn_prefix = f"t{turn_num:04d}"
+    work_pat = (
+        r"(?<![a-zA-Z0-9_/-])(\./)?(work_[a-z0-9_]+)(?=/)"
+        if content_only
+        else r"(?<![a-zA-Z0-9_/-])(\./)?(work_[a-z0-9_]+)"
+    )
+    out = re.sub(
+        work_pat,
+        lambda m: f"{m.group(1) or ''}bench_runs/{sid_tag}/{turn_prefix}_{m.group(2)}",
+        text,
+    )
+    out = re.sub(
+        r"(?<![a-zA-Z0-9_-])/tmp/dsh_([a-zA-Z0-9_.-]+)",
+        lambda m: m.group(0) if m.group(0).startswith(f"/tmp/dsh_{sid_tag}_") else f"/tmp/dsh_{sid_tag}_{turn_prefix}_{m.group(1)}",
+        out,
+    )
+    out = re.sub(
+        r"(?<![a-zA-Z0-9_-])dsh[-_]cli[-_]([a-zA-Z0-9_-]+)",
+        lambda m: m.group(0) if m.group(0).startswith(f"dsh-cli-{sid_tag}-") else f"dsh-cli-{sid_tag}-{turn_prefix}-{m.group(1)}",
+        out,
+    )
+    return out
+
+
+def isolate_value(val: Any, sid_tag: str, turn_num: int, key_name: str | None = None) -> Any:
+    if isinstance(val, str):
+        content_only = key_name is not None and key_name not in PATH_OR_COMMAND_ARG_KEYS
+        return isolate_text(val, sid_tag, turn_num, content_only=content_only)
+    if isinstance(val, list):
+        return [isolate_value(v, sid_tag, turn_num, key_name=key_name) for v in val]
+    if isinstance(val, dict):
+        return {k: isolate_value(v, sid_tag, turn_num, key_name=k) for k, v in val.items()}
+    return val
+
+
+def run_multi_turn_session(
+    session_idx: int,
+    traces: list[dict[str, Any]],
+    turns: int,
+    bwrap_script: str,
+    shared_users_root: Path,
+) -> dict[str, Any]:
+    sid_tag = f"sess{session_idx:04x}"
+    user_ws = shared_users_root / "tenant" / "workspace"
+    cwd = user_ws / "default"
+    cwd.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["DSH_USERS_ROOT"] = str(shared_users_root)
+    env["DSH_HOME"] = str(shared_users_root.parent)
+    env["DSH_SANDBOX_ALLOW_NETWORK"] = "false"
+
+    bash_total = 0
+    bash_ok = 0
+    tdd_expected_fail = 0
+    unexpected_failures: list[str] = []
+    t0 = time.perf_counter()
+
+    for turn in range(1, turns + 1):
+        tr = traces[(turn - 1 + session_idx) % len(traces)]
+        for step_idx, st in enumerate(tr["steps"]):
+            for tc in st.get("toolCalls", []):
+                name = tc["name"]
+                raw_args = json.loads(tc["arguments"]) if isinstance(tc["arguments"], str) else tc["arguments"]
+                args = isolate_value(raw_args, sid_tag, turn)
+                if name == "write":
+                    target = resolve_ws_path(cwd, args["path"])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(args["content"], encoding="utf-8")
+                elif name == "read":
+                    target = resolve_ws_path(cwd, args["path"])
+                    if not target.is_file():
+                        unexpected_failures.append(f"t={turn} step={step_idx} read missing: {args['path']}")
+                elif name == "edit":
+                    target = resolve_ws_path(cwd, args["path"])
+                    if not target.is_file():
+                        unexpected_failures.append(f"t={turn} step={step_idx} edit missing: {args['path']}")
+                    else:
+                        txt = target.read_text(encoding="utf-8")
+                        if args["old_string"] not in txt:
+                            unexpected_failures.append(f"t={turn} step={step_idx} old_string missing in {args['path']}")
+                        else:
+                            target.write_text(txt.replace(args["old_string"], args["new_string"], 1), encoding="utf-8")
+                elif name == "glob":
+                    _ = pyglob.glob(str(cwd / args["pattern"]), recursive=True)
+                elif name == "grep":
+                    target = resolve_ws_path(cwd, args["path"])
+                    if not target.exists():
+                        unexpected_failures.append(f"t={turn} step={step_idx} grep missing: {args['path']}")
+                elif name == "bash":
+                    bash_total += 1
+                    cmd_str = args["command"]
+                    proc = subprocess.run(
+                        ["sh", bwrap_script, "--bind", str(user_ws), str(user_ws), "--", "bash", "-c", cmd_str],
+                        cwd=str(cwd),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    is_intentional_tdd_red = (
+                        ":py-tdd-" in tr["id"] and step_idx == 4 and cmd_str.startswith("pytest -q ")
+                    )
+                    if proc.returncode == 0 and not is_intentional_tdd_red:
+                        bash_ok += 1
+                    elif proc.returncode == 1 and is_intentional_tdd_red:
+                        tdd_expected_fail += 1
+                    else:
+                        err_snip = (proc.stderr or proc.stdout).strip().replace("\n", " | ")[:200]
+                        unexpected_failures.append(
+                            f"t={turn} step={step_idx} exit={proc.returncode} cmd={cmd_str[:70]!r} err={err_snip!r}"
+                        )
+
+    return {
+        "id": f"multi-turn-session-{session_idx}",
+        "category": "multi-turn",
+        "bash_total": bash_total,
+        "bash_ok": bash_ok,
+        "tdd_expected_fail": tdd_expected_fail,
+        "unexpected_failures": unexpected_failures,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--catalog", required=True)
     ap.add_argument("--bwrap", required=True)
     ap.add_argument("--sample-per-archetype", type=int, default=0, help="0 = run ALL traces")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--multi-turn", type=int, default=0, help="If >0, run N consecutive isolated turns per concurrent session inside a shared tenant workspace")
+    ap.add_argument("--concurrent", type=int, default=2, help="Concurrent sessions sharing one tenant workspace in --multi-turn mode")
     args = ap.parse_args()
 
     traces: list[dict[str, Any]] = []
@@ -182,10 +325,20 @@ def main() -> None:
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = []
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-            futs = [ex.submit(run_trace, tr, args.bwrap, tmp_root) for tr in traces]
-            for fut in concurrent.futures.as_completed(futs):
-                results.append(fut.result())
+        if args.multi_turn > 0:
+            shared_users_root = tmp_root / "shared_tenant"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrent)) as ex:
+                futs = [
+                    ex.submit(run_multi_turn_session, i, traces, args.multi_turn, args.bwrap, shared_users_root)
+                    for i in range(max(1, args.concurrent))
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    results.append(fut.result())
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+                futs = [ex.submit(run_trace, tr, args.bwrap, tmp_root) for tr in traces]
+                for fut in concurrent.futures.as_completed(futs):
+                    results.append(fut.result())
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -199,8 +352,8 @@ def main() -> None:
     valid_pct = ((total_ok + total_tdd) / total_bash * 100.0) if total_bash else 0.0
 
     print(
-        f"\n=== REAL BWRAP VERIFICATION SUMMARY ({wall}s wall, {args.workers} workers) ===\n"
-        f"Traces verified : {len(results)} (passed={len(results) - len(failed_traces)}, failed={len(failed_traces)})\n"
+        f"\n=== REAL BWRAP VERIFICATION SUMMARY ({wall}s wall, workers={args.workers}, multi_turn={args.multi_turn}) ===\n"
+        f"Runs verified   : {len(results)} (passed={len(results) - len(failed_traces)}, failed={len(failed_traces)})\n"
         f"Bash commands   : {total_bash} | exit=0: {total_ok} ({ok_pct:.2f}%) | intentional TDD red exit=1: {total_tdd} | valid: {valid_pct:.2f}%"
     )
     if failed_traces:

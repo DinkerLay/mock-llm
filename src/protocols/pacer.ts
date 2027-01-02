@@ -41,6 +41,48 @@ export function sleep(ms: number): Promise<void> {
   return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve()
 }
 
+export function isResponseDisconnected(res: ServerResponse): boolean {
+  return res.writableEnded || res.destroyed || res.closed || Boolean(res.socket?.destroyed)
+}
+
+/**
+ * Sleeps for up to `ms` milliseconds, waking immediately with `false` if the HTTP response
+ * closes/destroys/errors before the timer fires. Prevents TTFT and token-pacing sleeps from
+ * holding streams open after client disconnects.
+ */
+export function sleepOrClose(ms: number, res?: ServerResponse): Promise<boolean> {
+  if (res && isResponseDisconnected(res)) return Promise.resolve(false)
+  if (ms <= 0) return Promise.resolve(true)
+  if (!res) {
+    return new Promise((resolve) => setTimeout(() => resolve(true), ms))
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      res.off('close', onClose)
+      res.off('error', onClose)
+      res.off('finish', onClose)
+      resolve(ok)
+    }
+    const onClose = () => finish(false)
+    res.once('close', onClose)
+    res.once('error', onClose)
+    res.once('finish', onClose)
+    if (isResponseDisconnected(res)) {
+      finish(false)
+      return
+    }
+    timer = setTimeout(() => finish(!isResponseDisconnected(res)), ms)
+  })
+}
+
 function toWellFormedString(text: string): string {
   const fn = (text as unknown as { toWellFormed?: () => string }).toWellFormed
   return typeof fn === 'function' ? fn.call(text) : text
@@ -76,21 +118,93 @@ export function writeSseHeaders(res: ServerResponse): void {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
-    connection: 'keep-alive',
     'x-accel-buffering': 'no',
   })
 }
 
+export interface SseBackpressureTracker {
+  events: number
+  waitMs: number
+}
+
+export function createBackpressureTracker(): SseBackpressureTracker {
+  return { events: 0, waitMs: 0 }
+}
+
+/**
+ * Writes a raw chunk to an HTTP ServerResponse while honoring Node.js stream backpressure.
+ * Fast path (`res.write() === true`) returns synchronously without allocating listeners.
+ * When the kernel send buffer is saturated (`res.write() === false`), pauses until `drain`,
+ * `close`, or `error` so slow downstream workers never cause unbounded heap growth.
+ */
+export async function writeWithBackpressure(
+  res: ServerResponse,
+  chunk: string,
+  tracker?: SseBackpressureTracker,
+): Promise<boolean> {
+  if (isResponseDisconnected(res)) return false
+  let ok: boolean
+  try {
+    ok = res.write(chunk)
+  } catch {
+    return false
+  }
+  if (ok) return true
+
+  const started = performance.now()
+  if (tracker) tracker.events++
+
+  const alive = await new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (canContinue: boolean) => {
+      if (settled) return
+      settled = true
+      res.off('drain', onDrain)
+      res.off('close', onAbort)
+      res.off('error', onAbort)
+      res.off('finish', onAbort)
+      resolve(canContinue)
+    }
+    const onDrain = () => finish(!isResponseDisconnected(res))
+    const onAbort = () => finish(false)
+    res.once('drain', onDrain)
+    res.once('close', onAbort)
+    res.once('error', onAbort)
+    res.once('finish', onAbort)
+    if (isResponseDisconnected(res)) finish(false)
+  })
+
+  if (tracker) tracker.waitMs += Math.max(0, performance.now() - started)
+  return alive && !isResponseDisconnected(res)
+}
+
 export function writeSseData(res: ServerResponse, payload: unknown): boolean {
-  if (res.writableEnded || res.destroyed) return false
+  if (isResponseDisconnected(res)) return false
   res.write(`data: ${JSON.stringify(payload)}\n\n`)
   return true
 }
 
+export async function writeSseDataAsync(
+  res: ServerResponse,
+  payload: unknown,
+  tracker?: SseBackpressureTracker,
+): Promise<boolean> {
+  return writeWithBackpressure(res, `data: ${JSON.stringify(payload)}\n\n`, tracker)
+}
+
 export function writeNamedSse(res: ServerResponse, eventName: string, payload: unknown): boolean {
-  if (res.writableEnded || res.destroyed) return false
+  if (isResponseDisconnected(res)) return false
   res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
   return true
+}
+
+export async function writeNamedSseAsync(
+  res: ServerResponse,
+  eventName: string,
+  payload: unknown,
+  tracker?: SseBackpressureTracker,
+): Promise<boolean> {
+  return writeWithBackpressure(res, `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`, tracker)
 }
 
 export function safeParseJsonObject(raw: string): Record<string, unknown> {
@@ -120,15 +234,17 @@ export class MonotonicTokenPacer {
     return Math.max(0.001, (performance.now() - this.startMs) / 1000)
   }
 
-  async pace(chunkText: string): Promise<void> {
+  async pace(chunkText: string, res?: ServerResponse): Promise<boolean> {
+    if (res && isResponseDisconnected(res)) return false
     const tok = Math.max(0.25, chunkText.length / CHARS_PER_TOKEN)
     this.emittedTokens += tok
-    if (this.tokPerSec <= 0) return
+    if (this.tokPerSec <= 0) return true
     const targetElapsedMs = (this.emittedTokens / this.tokPerSec) * 1000
     const remainingMs = targetElapsedMs - (performance.now() - this.startMs)
     if (remainingMs >= 2) {
-      await sleep(remainingMs)
+      return sleepOrClose(remainingMs, res)
     }
+    return !res || !isResponseDisconnected(res)
   }
 }
 

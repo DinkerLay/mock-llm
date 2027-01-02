@@ -98,6 +98,10 @@ export interface StreamDeliveryStats {
   readonly aborted: boolean
   /** True when the remote client closed/destroyed the socket before full response delivery. */
   readonly clientDisconnected: boolean
+  /** Number of times `res.write()` returned `false` and awaited socket `drain`. */
+  readonly backpressureEvents?: number
+  /** Total wall-clock milliseconds spent waiting on TCP `drain` backpressure. */
+  readonly backpressureWaitMs?: number
 }
 
 export interface ProtocolErrorShape {

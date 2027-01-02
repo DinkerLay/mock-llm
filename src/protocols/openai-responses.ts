@@ -13,12 +13,14 @@
 import crypto from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import {
+  createBackpressureTracker,
   estimateCompletionTokens,
+  isResponseDisconnected,
   MonotonicTokenPacer,
-  sleep,
+  sleepOrClose,
   splitIntoChunks,
   UNPACED_CHUNK_CHARS,
-  writeNamedSse,
+  writeNamedSseAsync,
   writeSseHeaders,
 } from './pacer.js'
 import { sendOpenAiError } from './openai-chat.js'
@@ -380,8 +382,13 @@ export async function sendOpenAiResponsesCompletion(
   const reasoningItemId = `rs_mock_${idSuffix}`
   const messageItemId = `msg_mock_${idSuffix}`
 
-  if (plan.ttftMs > 0) await sleep(plan.ttftMs)
-  if (res.writableEnded || res.destroyed) {
+  if (plan.ttftMs > 0) {
+    const alive = await sleepOrClose(plan.ttftMs, res)
+    if (!alive) {
+      return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
+    }
+  }
+  if (isResponseDisconnected(res)) {
     return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
   }
 
@@ -441,17 +448,23 @@ export async function sendOpenAiResponsesCompletion(
   writeSseHeaders(res)
 
   const pacer = new MonotonicTokenPacer(plan.tokPerSec)
+  const bp = createBackpressureTracker()
   let seq = 0
   let framesEmitted = 0
   let outputIndex = 0
   const completedOutput: unknown[] = []
 
-  const emit = (eventName: string, body: Record<string, unknown>): boolean => {
-    const ok = writeNamedSse(res, eventName, {
-      type: eventName,
-      sequence_number: seq++,
-      ...body,
-    })
+  const emit = async (eventName: string, body: Record<string, unknown>): Promise<boolean> => {
+    const ok = await writeNamedSseAsync(
+      res,
+      eventName,
+      {
+        type: eventName,
+        sequence_number: seq++,
+        ...body,
+      },
+      bp,
+    )
     if (ok) framesEmitted++
     return ok
   }
@@ -472,6 +485,8 @@ export async function sendOpenAiResponsesCompletion(
       streamSec: pacer.elapsedSec,
       aborted,
       clientDisconnected: !aborted,
+      backpressureEvents: bp.events,
+      backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
     }
   }
 
@@ -484,37 +499,37 @@ export async function sendOpenAiResponsesCompletion(
     outputText: '',
     usage: null,
   })
-  if (!emit('response.created', { response: initialResp })) return disconnectedStats(false)
-  if (!emit('response.in_progress', { response: initialResp })) return disconnectedStats(false)
+  if (!(await emit('response.created', { response: initialResp }))) return disconnectedStats(false)
+  if (!(await emit('response.in_progress', { response: initialResp }))) return disconnectedStats(false)
   if (maybeAbort()) return disconnectedStats(true)
 
   // 1. Reasoning output item
   if (hasReasoning) {
     const rIdx = outputIndex++
     const addedItem = { id: reasoningItemId, type: 'reasoning', status: 'in_progress', summary: [] }
-    if (!emit('response.output_item.added', { output_index: rIdx, item: addedItem })) {
+    if (!(await emit('response.output_item.added', { output_index: rIdx, item: addedItem }))) {
       return disconnectedStats(false)
     }
     if (
-      !emit('response.reasoning_summary_part.added', {
+      !(await emit('response.reasoning_summary_part.added', {
         item_id: reasoningItemId,
         output_index: rIdx,
         summary_index: 0,
         part: { type: 'summary_text', text: '' },
-      })
+      }))
     ) {
       return disconnectedStats(false)
     }
     for (const chunk of splitIntoChunks(plan.reasoning)) {
-      const ok = emit('response.reasoning_summary_text.delta', {
+      const ok = await emit('response.reasoning_summary_text.delta', {
         item_id: reasoningItemId,
         output_index: rIdx,
         summary_index: 0,
         delta: chunk,
       })
-      const aborted = maybeAbort()
-      if (!ok || aborted) return disconnectedStats(aborted)
-      await pacer.pace(chunk)
+      if (!ok) return disconnectedStats(false)
+      if (maybeAbort()) return disconnectedStats(true)
+      if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
     }
     const doneReasoningItem = {
       id: reasoningItemId,
@@ -523,19 +538,19 @@ export async function sendOpenAiResponsesCompletion(
       summary: [{ type: 'summary_text', text: plan.reasoning }],
     }
     if (
-      !emit('response.reasoning_summary_text.done', {
+      !(await emit('response.reasoning_summary_text.done', {
         item_id: reasoningItemId,
         output_index: rIdx,
         summary_index: 0,
         text: plan.reasoning,
-      }) ||
-      !emit('response.reasoning_summary_part.done', {
+      })) ||
+      !(await emit('response.reasoning_summary_part.done', {
         item_id: reasoningItemId,
         output_index: rIdx,
         summary_index: 0,
         part: { type: 'summary_text', text: plan.reasoning },
-      }) ||
-      !emit('response.output_item.done', { output_index: rIdx, item: doneReasoningItem })
+      })) ||
+      !(await emit('response.output_item.done', { output_index: rIdx, item: doneReasoningItem }))
     ) {
       return disconnectedStats(false)
     }
@@ -552,29 +567,29 @@ export async function sendOpenAiResponsesCompletion(
       role: 'assistant',
       content: [],
     }
-    if (!emit('response.output_item.added', { output_index: mIdx, item: addedMsg })) {
+    if (!(await emit('response.output_item.added', { output_index: mIdx, item: addedMsg }))) {
       return disconnectedStats(false)
     }
     if (
-      !emit('response.content_part.added', {
+      !(await emit('response.content_part.added', {
         item_id: messageItemId,
         output_index: mIdx,
         content_index: 0,
         part: { type: 'output_text', text: '', annotations: [] },
-      })
+      }))
     ) {
       return disconnectedStats(false)
     }
     for (const chunk of splitIntoChunks(plan.content)) {
-      const ok = emit('response.output_text.delta', {
+      const ok = await emit('response.output_text.delta', {
         item_id: messageItemId,
         output_index: mIdx,
         content_index: 0,
         delta: chunk,
       })
-      const aborted = maybeAbort()
-      if (!ok || aborted) return disconnectedStats(aborted)
-      await pacer.pace(chunk)
+      if (!ok) return disconnectedStats(false)
+      if (maybeAbort()) return disconnectedStats(true)
+      if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
     }
     const doneMsg = {
       id: messageItemId,
@@ -584,19 +599,19 @@ export async function sendOpenAiResponsesCompletion(
       content: [{ type: 'output_text', text: plan.content, annotations: [] }],
     }
     if (
-      !emit('response.output_text.done', {
+      !(await emit('response.output_text.done', {
         item_id: messageItemId,
         output_index: mIdx,
         content_index: 0,
         text: plan.content,
-      }) ||
-      !emit('response.content_part.done', {
+      })) ||
+      !(await emit('response.content_part.done', {
         item_id: messageItemId,
         output_index: mIdx,
         content_index: 0,
         part: { type: 'output_text', text: plan.content, annotations: [] },
-      }) ||
-      !emit('response.output_item.done', { output_index: mIdx, item: doneMsg })
+      })) ||
+      !(await emit('response.output_item.done', { output_index: mIdx, item: doneMsg }))
     ) {
       return disconnectedStats(false)
     }
@@ -617,23 +632,23 @@ export async function sendOpenAiResponsesCompletion(
         name: tc.name,
         arguments: '',
       }
-      if (!emit('response.output_item.added', { output_index: fcIdx, item: addedFc })) {
+      if (!(await emit('response.output_item.added', { output_index: fcIdx, item: addedFc }))) {
         return disconnectedStats(false)
       }
-      if (plan.paceArgs) await pacer.pace(tc.name)
+      if (plan.paceArgs && !(await pacer.pace(tc.name, res))) return disconnectedStats(false)
 
       const argChunks = plan.paceArgs
         ? splitIntoChunks(tc.arguments)
         : splitIntoChunks(tc.arguments, UNPACED_CHUNK_CHARS)
       for (const argChunk of argChunks) {
-        const ok = emit('response.function_call_arguments.delta', {
+        const ok = await emit('response.function_call_arguments.delta', {
           item_id: fcId,
           output_index: fcIdx,
           delta: argChunk,
         })
-        const aborted = maybeAbort()
-        if (!ok || aborted) return disconnectedStats(aborted)
-        if (plan.paceArgs) await pacer.pace(argChunk)
+        if (!ok) return disconnectedStats(false)
+        if (maybeAbort()) return disconnectedStats(true)
+        if (plan.paceArgs && !(await pacer.pace(argChunk, res))) return disconnectedStats(false)
       }
 
       const doneFc = {
@@ -645,13 +660,13 @@ export async function sendOpenAiResponsesCompletion(
         arguments: tc.arguments,
       }
       if (
-        !emit('response.function_call_arguments.done', {
+        !(await emit('response.function_call_arguments.done', {
           item_id: fcId,
           output_index: fcIdx,
           name: tc.name,
           arguments: tc.arguments,
-        }) ||
-        !emit('response.output_item.done', { output_index: fcIdx, item: doneFc })
+        })) ||
+        !(await emit('response.output_item.done', { output_index: fcIdx, item: doneFc }))
       ) {
         return disconnectedStats(false)
       }
@@ -680,11 +695,11 @@ export async function sendOpenAiResponsesCompletion(
       total_tokens: plan.promptTokens + finalCompletionTokens,
     },
   })
-  if (!emit('response.completed', { response: completedResp })) {
+  if (!(await emit('response.completed', { response: completedResp }))) {
     return disconnectedStats(false)
   }
 
-  if (res.writableEnded || res.destroyed) {
+  if (isResponseDisconnected(res)) {
     return disconnectedStats(false)
   }
   res.end()
@@ -695,6 +710,8 @@ export async function sendOpenAiResponsesCompletion(
     streamSec: pacer.elapsedSec,
     aborted: false,
     clientDisconnected: false,
+    backpressureEvents: bp.events,
+    backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
   }
 }
 

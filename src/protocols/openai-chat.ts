@@ -8,13 +8,16 @@
 import type { ServerResponse } from 'node:http'
 import { extractMessageText } from '../cassette.js'
 import {
+  createBackpressureTracker,
   estimateCompletionTokens,
+  isResponseDisconnected,
   MonotonicTokenPacer,
-  sleep,
+  sleepOrClose,
   splitIntoChunks,
   UNPACED_CHUNK_CHARS,
-  writeSseData,
+  writeSseDataAsync,
   writeSseHeaders,
+  writeWithBackpressure,
 } from './pacer.js'
 import { validateReasoningEffort } from './reasoning.js'
 import {
@@ -52,7 +55,7 @@ interface OpenAiChatRequestBody {
 
 export function sendOpenAiError(res: ServerResponse, err: ProtocolErrorShape): void {
   if (res.headersSent) {
-    if (!res.writableEnded) res.end()
+    if (!res.writableEnded && !res.destroyed) res.destroy()
     return
   }
   const openAiType =
@@ -168,8 +171,13 @@ export async function sendOpenAiChatCompletion(
   const finishReason = hasTools ? 'tool_calls' : 'stop'
   const { completionTokens, reasoningTokens } = estimateCompletionTokens(plan)
 
-  if (plan.ttftMs > 0) await sleep(plan.ttftMs)
-  if (res.writableEnded || res.destroyed) {
+  if (plan.ttftMs > 0) {
+    const alive = await sleepOrClose(plan.ttftMs, res)
+    if (!alive) {
+      return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
+    }
+  }
+  if (isResponseDisconnected(res)) {
     return { completionTokens: 0, pacedTokens: 0, streamSec: 0, aborted: false, clientDisconnected: true }
   }
 
@@ -214,6 +222,7 @@ export async function sendOpenAiChatCompletion(
   writeSseHeaders(res)
 
   const pacer = new MonotonicTokenPacer(plan.tokPerSec)
+  const bp = createBackpressureTracker()
   let sentRole = false
   let framesEmitted = 0
 
@@ -233,51 +242,61 @@ export async function sendOpenAiChatCompletion(
       streamSec: pacer.elapsedSec,
       aborted,
       clientDisconnected: !aborted,
+      backpressureEvents: bp.events,
+      backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
     }
   }
 
   // 1. Stream reasoning_content (DeepSeek / thinking models)
   for (const chunk of splitIntoChunks(plan.reasoning)) {
-    const ok = writeSseData(res, {
-      id: plan.id,
-      object: 'chat.completion.chunk',
-      created: plan.created,
-      model: plan.model,
-      choices: [
-        {
-          index: 0,
-          delta: sentRole ? { reasoning_content: chunk } : { role: 'assistant', reasoning_content: chunk },
-          finish_reason: null,
-        },
-      ],
-    })
+    const ok = await writeSseDataAsync(
+      res,
+      {
+        id: plan.id,
+        object: 'chat.completion.chunk',
+        created: plan.created,
+        model: plan.model,
+        choices: [
+          {
+            index: 0,
+            delta: sentRole ? { reasoning_content: chunk } : { role: 'assistant', reasoning_content: chunk },
+            finish_reason: null,
+          },
+        ],
+      },
+      bp,
+    )
     if (!ok) return disconnectedStats(false)
     sentRole = true
     framesEmitted++
     if (maybeAbort()) return disconnectedStats(true)
-    await pacer.pace(chunk)
+    if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
   }
 
   // 2. Stream assistant text content
   for (const chunk of splitIntoChunks(plan.content)) {
-    const ok = writeSseData(res, {
-      id: plan.id,
-      object: 'chat.completion.chunk',
-      created: plan.created,
-      model: plan.model,
-      choices: [
-        {
-          index: 0,
-          delta: sentRole ? { content: chunk } : { role: 'assistant', content: chunk },
-          finish_reason: null,
-        },
-      ],
-    })
+    const ok = await writeSseDataAsync(
+      res,
+      {
+        id: plan.id,
+        object: 'chat.completion.chunk',
+        created: plan.created,
+        model: plan.model,
+        choices: [
+          {
+            index: 0,
+            delta: sentRole ? { content: chunk } : { role: 'assistant', content: chunk },
+            finish_reason: null,
+          },
+        ],
+      },
+      bp,
+    )
     if (!ok) return disconnectedStats(false)
     sentRole = true
     framesEmitted++
     if (maybeAbort()) return disconnectedStats(true)
-    await pacer.pace(chunk)
+    if (!(await pacer.pace(chunk, res))) return disconnectedStats(false)
   }
 
   // 3. Stream chunked tool_calls
@@ -288,38 +307,9 @@ export async function sendOpenAiChatCompletion(
         ? splitIntoChunks(tc.arguments)
         : splitIntoChunks(tc.arguments, UNPACED_CHUNK_CHARS)
       const firstArg = argChunks[0] ?? ''
-      const okFirst = writeSseData(res, {
-        id: plan.id,
-        object: 'chat.completion.chunk',
-        created: plan.created,
-        model: plan.model,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              ...(sentRole ? {} : { role: 'assistant' }),
-              tool_calls: [
-                {
-                  index: tcIdx,
-                  id: tc.id,
-                  type: 'function',
-                  function: { name: tc.name, arguments: firstArg },
-                },
-              ],
-            },
-            finish_reason: null,
-          },
-        ],
-      })
-      if (!okFirst) return disconnectedStats(false)
-      sentRole = true
-      framesEmitted++
-      if (maybeAbort()) return disconnectedStats(true)
-      if (plan.paceArgs) await pacer.pace(tc.name + firstArg)
-
-      for (let i = 1; i < argChunks.length; i++) {
-        const argChunk = argChunks[i]!
-        const okArg = writeSseData(res, {
+      const okFirst = await writeSseDataAsync(
+        res,
+        {
           id: plan.id,
           object: 'chat.completion.chunk',
           created: plan.created,
@@ -328,34 +318,75 @@ export async function sendOpenAiChatCompletion(
             {
               index: 0,
               delta: {
+                ...(sentRole ? {} : { role: 'assistant' }),
                 tool_calls: [
                   {
                     index: tcIdx,
-                    function: { arguments: argChunk },
+                    id: tc.id,
+                    type: 'function',
+                    function: { name: tc.name, arguments: firstArg },
                   },
                 ],
               },
               finish_reason: null,
             },
           ],
-        })
+        },
+        bp,
+      )
+      if (!okFirst) return disconnectedStats(false)
+      sentRole = true
+      framesEmitted++
+      if (maybeAbort()) return disconnectedStats(true)
+      if (plan.paceArgs && !(await pacer.pace(tc.name + firstArg, res))) return disconnectedStats(false)
+
+      for (let i = 1; i < argChunks.length; i++) {
+        const argChunk = argChunks[i]!
+        const okArg = await writeSseDataAsync(
+          res,
+          {
+            id: plan.id,
+            object: 'chat.completion.chunk',
+            created: plan.created,
+            model: plan.model,
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: tcIdx,
+                      function: { arguments: argChunk },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          bp,
+        )
         if (!okArg) return disconnectedStats(false)
         framesEmitted++
         if (maybeAbort()) return disconnectedStats(true)
-        if (plan.paceArgs) await pacer.pace(argChunk)
+        if (plan.paceArgs && !(await pacer.pace(argChunk, res))) return disconnectedStats(false)
       }
     }
   }
 
   // Ensure completely empty replies still emit an assistant role frame (P2-4a)
   if (!sentRole) {
-    const okEmpty = writeSseData(res, {
-      id: plan.id,
-      object: 'chat.completion.chunk',
-      created: plan.created,
-      model: plan.model,
-      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
-    })
+    const okEmpty = await writeSseDataAsync(
+      res,
+      {
+        id: plan.id,
+        object: 'chat.completion.chunk',
+        created: plan.created,
+        model: plan.model,
+        choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
+      },
+      bp,
+    )
     if (!okEmpty) return disconnectedStats(false)
     sentRole = true
     framesEmitted++
@@ -366,39 +397,47 @@ export async function sendOpenAiChatCompletion(
   if (maybeAbort(true)) return disconnectedStats(true)
 
   // 4. Finish reason chunk
-  const okFinish = writeSseData(res, {
-    id: plan.id,
-    object: 'chat.completion.chunk',
-    created: plan.created,
-    model: plan.model,
-    choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-  })
+  const okFinish = await writeSseDataAsync(
+    res,
+    {
+      id: plan.id,
+      object: 'chat.completion.chunk',
+      created: plan.created,
+      model: plan.model,
+      choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+    },
+    bp,
+  )
   if (!okFinish) return disconnectedStats(false)
 
   // 5. Final usage chunk (gated by `stream_options.include_usage !== false`, P2-1)
   const pacedTokens = Math.max(1, Math.round(pacer.tokensEmitted))
   const finalCompletionTokens = Math.max(completionTokens, pacedTokens)
   if (plan.meta?.includeUsage !== false) {
-    const okUsage = writeSseData(res, {
-      id: plan.id,
-      object: 'chat.completion.chunk',
-      created: plan.created,
-      model: plan.model,
-      choices: [],
-      usage: {
-        prompt_tokens: plan.promptTokens,
-        completion_tokens: finalCompletionTokens,
-        total_tokens: plan.promptTokens + finalCompletionTokens,
-        completion_tokens_details: { reasoning_tokens: reasoningTokens },
+    const okUsage = await writeSseDataAsync(
+      res,
+      {
+        id: plan.id,
+        object: 'chat.completion.chunk',
+        created: plan.created,
+        model: plan.model,
+        choices: [],
+        usage: {
+          prompt_tokens: plan.promptTokens,
+          completion_tokens: finalCompletionTokens,
+          total_tokens: plan.promptTokens + finalCompletionTokens,
+          completion_tokens_details: { reasoning_tokens: reasoningTokens },
+        },
       },
-    })
+      bp,
+    )
     if (!okUsage) return disconnectedStats(false)
   }
 
-  if (res.writableEnded || res.destroyed) {
+  const okDone = await writeWithBackpressure(res, 'data: [DONE]\n\n', bp)
+  if (!okDone) {
     return disconnectedStats(false)
   }
-  res.write('data: [DONE]\n\n')
   res.end()
 
   return {
@@ -407,6 +446,8 @@ export async function sendOpenAiChatCompletion(
     streamSec: pacer.elapsedSec,
     aborted: false,
     clientDisconnected: false,
+    backpressureEvents: bp.events,
+    backpressureWaitMs: Math.round(bp.waitMs * 10) / 10,
   }
 }
 

@@ -32,6 +32,7 @@ export const ALL_DEPTH_TIERS: readonly DepthTier[] = ['short', 'medium', 'long']
 
 export type TraceDatasetId =
   | 'builtin-starter'
+  | 'sandbox-executable'
   | 'wildclaw-dsh'
   | 'tb21-dsh'
   | 'widesearch-swarm-dsh'
@@ -42,10 +43,11 @@ export type TraceDatasetId =
   | 'memmate-tools'
   | 'memmate-finance'
 
-export type ProfileId = 'starter' | 'mit' | 'balanced' | 'coding' | 'non-coding' | 'full'
+export type ProfileId = 'starter' | 'executable' | 'mit' | 'balanced' | 'coding' | 'non-coding' | 'full'
 
 export const ALL_PROFILES: readonly ProfileId[] = [
   'starter',
+  'executable',
   'mit',
   'balanced',
   'coding',

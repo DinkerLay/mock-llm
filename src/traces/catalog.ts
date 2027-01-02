@@ -244,6 +244,9 @@ function resolveEnabledDatasets(
   if (profile === 'starter') {
     return new Set<TraceDatasetId>(['builtin-starter'])
   }
+  if (profile === 'executable') {
+    return new Set<TraceDatasetId>(['sandbox-executable'])
+  }
   const allowedCats = resolveProfileCategories(profile, explicitCategories)
   if (profile === 'mit') {
     const out = new Set<TraceDatasetId>()

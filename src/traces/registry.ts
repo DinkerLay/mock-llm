@@ -30,6 +30,20 @@ export const TRACE_DATASET_REGISTRY: readonly DatasetMetadata[] = [
     approxUniqueTasks: 10,
   },
   {
+    id: 'sandbox-executable',
+    name: 'Self-Bootstrapping Air-Gapped Sandbox-Executable DSH Benchmark',
+    tier: 'mit',
+    primaryCategory: 'coding-terminal',
+    categories: ALL_SCENARIO_CATEGORIES,
+    license: 'MIT',
+    upstreamUrl: 'https://github.com/DinkerLay/mock-llm',
+    description:
+      '210 bwrap-verified, 100% offline self-bootstrapping native DSH trajectories spanning compilers (C++/g++/esbuild/pytest), frontend HTML/TS apps, quant finance (Monte Carlo/Excel/PDF), Office (.docx/.pptx/.xlsx/pdfplumber), scikit-learn ML, SQLite/DevOps, persistent /tmp & /opt/user-env, corpus synthesis, and compliance audits.',
+    defaultSelected: false,
+    approxTraceCount: 210,
+    approxUniqueTasks: 210,
+  },
+  {
     id: 'wildclaw-dsh',
     name: 'WildClawBench Native DSH Traces (Valen-Team/Roller)',
     tier: 'mit',
@@ -169,7 +183,7 @@ export const TRACE_DATASET_BY_ID: ReadonlyMap<TraceDatasetId, DatasetMetadata> =
 export const ALL_TRACE_DATASET_IDS: readonly TraceDatasetId[] = TRACE_DATASET_REGISTRY.map((d) => d.id)
 
 export const MIT_TIER_DATASET_IDS: readonly TraceDatasetId[] = TRACE_DATASET_REGISTRY
-  .filter((d) => d.tier === 'mit')
+  .filter((d) => d.tier === 'mit' && d.defaultSelected)
   .map((d) => d.id)
 
 /**

@@ -173,6 +173,11 @@ test('1. Selectable native DSH dataset validation fails loudly (B5) and filters 
   })
   assert.ok(finOnly.traces.length >= 1)
   assert.ok(finOnly.traces.every((t) => t.category === 'finance-docs'))
+
+  const execCat = new TraceCatalog({ profile: 'executable', includeBuiltinStarter: false })
+  assert.equal(execCat.traces.length, 210)
+  assert.equal(execCat.byCategory.size, ALL_SCENARIO_CATEGORIES.length)
+  assert.ok(execCat.traces.every((t) => t.datasetId === 'sandbox-executable'))
 })
 
 test('2. Discovery endpoints (/health, /metrics, /v1/models, /v1/datasets, /v1/traces/sample) & monotonic 200 tok/s pacing', async () => {
@@ -201,7 +206,7 @@ test('2. Discovery endpoints (/health, /metrics, /v1/models, /v1/datasets, /v1/t
     }
     assert.equal(dsJson.availableCategories.length, ALL_SCENARIO_CATEGORIES.length)
     assert.ok(dsJson.totalLoadedTraces >= 10)
-    assert.equal(dsJson.datasets.length, 10)
+    assert.equal(dsJson.datasets.length, 11)
 
     const sampleRes = await fetch(`${base}/v1/traces/sample`, {
       method: 'POST',
